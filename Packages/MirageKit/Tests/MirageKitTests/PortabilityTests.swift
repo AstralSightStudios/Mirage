@@ -83,6 +83,23 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
 }
 
 @Test func unixSocketPathCapacityBoundarySelectsTransportForAllEndpoints() throws {
+#if os(Windows)
+    let paths = DevicePaths(root: URL(fileURLWithPath: "/fixture", isDirectory: true), shortID: "windows")
+    let endpoints = try DeviceEndpoints.forHost(paths)
+    let values = [endpoints.qmp, endpoints.qmpAux, endpoints.vnc,
+                  endpoints.console, endpoints.gdb]
+    let ports = values.compactMap { endpoint -> Int? in
+        guard case .tcp(let port) = endpoint else { return nil }
+        return port
+    }
+    #expect(ports.count == 5)
+    #expect(Set(ports).count == 5)
+    if case .tcp(let vnc) = endpoints.vnc {
+        #expect((5900..<6000).contains(vnc))
+    } else {
+        Issue.record("Windows host endpoints must use loopback TCP")
+    }
+#else
     let capacity = DeviceEndpoints.unixSocketPathCapacity
     let suffixes = ["qmp.sock", "qmp-aux.sock", "vnc.sock", "console.sock", "gdb.sock"]
     let longestSuffix = suffixes.map { $0.utf8.count + 1 }.max()!
@@ -115,6 +132,22 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
         }
     }
 
+    // A multibyte directory name has one fewer character than UTF-8 bytes.
+    // At the exact byte capacity this must choose TCP, not treat the path as
+    // one character shorter and incorrectly keep Unix sockets.
+    let multibyteDirectoryLength = capacity - longestSuffix
+    let multibyteDirectoryPath = "/é" + String(repeating: "r", count: multibyteDirectoryLength - 3)
+    let multibytePathnames = suffixes.map { "\(multibyteDirectoryPath)/\($0)" }
+    #expect(multibytePathnames.map { $0.utf8.count }.max() == capacity)
+    #expect(multibytePathnames.map { $0.count }.max() == capacity - 1)
+    let multibyteEndpoints = try DeviceEndpoints.forRuntimeDirectory(
+        URL(fileURLWithPath: multibyteDirectoryPath, isDirectory: true))
+    #expect([multibyteEndpoints.qmp, multibyteEndpoints.qmpAux, multibyteEndpoints.vnc,
+             multibyteEndpoints.console, multibyteEndpoints.gdb].allSatisfy {
+        if case .tcp = $0 { return true }
+        return false
+    })
+
     // This is the runtime directory fixed by the Q64GL isolated-run plan.
     // Compute path lengths only; do not inspect or create the directory.
     let isolatedRuntime = URL(fileURLWithPath:
@@ -140,6 +173,7 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
         if !hostRequiresTCP, case .unix = endpoint { return true }
         return false
     })
+#endif
 }
 
 @Test func loopbackEndpoints() throws {
