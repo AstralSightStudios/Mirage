@@ -156,8 +156,10 @@ public final class DeviceSession {
             } else {
                 state = .running
             }
-            await attachConsole(plan.endpoints)
-            await attachScreen(plan.endpoints)
+            let console = await RuntimeEndpointConnector.connectConsole(plan.endpoints.console, timeout: 5)
+            let vnc = await RuntimeEndpointConnector.connectVNC(plan.endpoints.vnc, timeout: 10)
+            attachConsole(console)
+            attachScreen(vnc)
         } catch {
             lastError = error.localizedDescription
             if let p = process, p.isRunning { p.terminate() }
@@ -352,16 +354,13 @@ public final class DeviceSession {
         let endpoints = record.endpoints(paths)
         self.endpoints = endpoints
         watchExit(pid: record.pid)
-        var q = try? await QMPClient.connect(endpoints.qmp, timeout: 1)
-        if q == nil {
-            q = try? await QMPClient.connect(endpoints.qmpAux, timeout: 1)
-        }
-        if let q {
+        let connections = await RuntimeEndpointConnector.connect(endpoints)
+        if let q = connections.qmp {
             adoptQMP(q)
             if let s = try? await q.status(), !s.running { state = s.status == "paused" ? .paused : .running }
         }
-        await attachConsole(endpoints)
-        await attachScreen(endpoints)
+        attachConsole(connections.console)
+        attachScreen(connections.vnc)
         return true
     }
 
@@ -395,8 +394,8 @@ public final class DeviceSession {
         if state == .injectingShell { state = .running }
     }
 
-    private func attachConsole(_ endpoints: DeviceEndpoints) async {
-        guard let c = try? await ConsoleConnection.connect(endpoints.console, timeout: 5) else { return }
+    private func attachConsole(_ connection: ConsoleConnection?) {
+        guard let c = connection else { return }
         console = c
         consoleConnected = true
         c.start(onData: { [weak self] data in
@@ -411,8 +410,8 @@ public final class DeviceSession {
         for h in consoleObservers.values { h(data) }
     }
 
-    private func attachScreen(_ endpoints: DeviceEndpoints) async {
-        guard let v = try? await VNCClient.connect(endpoints.vnc, timeout: 10) else { return }
+    private func attachScreen(_ connection: VNCClient?) {
+        guard let v = connection else { return }
         vnc = v
         let size = v.size
         screenSize = CGSize(width: size.width, height: size.height)
@@ -563,6 +562,42 @@ final class FrameMailbox: @unchecked Sendable {
         let f = frame
         frame = nil
         return f
+    }
+}
+
+struct RuntimeEndpointConnections: Sendable {
+    let qmp: QMPClient?
+    let vnc: VNCClient?
+    let console: ConsoleConnection?
+}
+
+/// The single best-effort connection path used when attaching to a runtime
+/// record. All clients consume the same persisted endpoint selection.
+enum RuntimeEndpointConnector {
+    static func connect(_ endpoints: DeviceEndpoints,
+                        qmpTimeout: TimeInterval = 1,
+                        consoleTimeout: TimeInterval = 5,
+                        vncTimeout: TimeInterval = 10) async -> RuntimeEndpointConnections {
+        let qmp = await connectQMP(endpoints, timeout: qmpTimeout)
+        let console = await connectConsole(endpoints.console, timeout: consoleTimeout)
+        let vnc = await connectVNC(endpoints.vnc, timeout: vncTimeout)
+        return RuntimeEndpointConnections(qmp: qmp, vnc: vnc, console: console)
+    }
+
+    static func connectQMP(_ endpoints: DeviceEndpoints, timeout: TimeInterval = 1) async -> QMPClient? {
+        var qmp = try? await QMPClient.connect(endpoints.qmp, timeout: timeout)
+        if qmp == nil {
+            qmp = try? await QMPClient.connect(endpoints.qmpAux, timeout: timeout)
+        }
+        return qmp
+    }
+
+    static func connectConsole(_ endpoint: QEMUEndpoint, timeout: TimeInterval = 5) async -> ConsoleConnection? {
+        try? await ConsoleConnection.connect(endpoint, timeout: timeout)
+    }
+
+    static func connectVNC(_ endpoint: QEMUEndpoint, timeout: TimeInterval = 10) async -> VNCClient? {
+        try? await VNCClient.connect(endpoint, timeout: timeout)
     }
 }
 

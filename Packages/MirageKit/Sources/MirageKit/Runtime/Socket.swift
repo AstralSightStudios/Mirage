@@ -143,6 +143,16 @@ public struct DeviceEndpoints: Codable, Hashable, Sendable {
     public var console: QEMUEndpoint
     public var gdb: QEMUEndpoint
 
+    /// The pathname capacity used by `sockaddr_un.sun_path` on this host.
+    static var unixSocketPathCapacity: Int {
+        #if os(Windows)
+        return 0
+        #else
+        let address = sockaddr_un()
+        return MemoryLayout.size(ofValue: address.sun_path)
+        #endif
+    }
+
     /// Unix sockets in the device's runtime directory.
     public static func unix(_ paths: DevicePaths) -> DeviceEndpoints {
         DeviceEndpoints(qmp: .unix(paths.qmpSocket.path),
@@ -174,7 +184,25 @@ public struct DeviceEndpoints: Codable, Hashable, Sendable {
         #if os(Windows)
         return try loopback()
         #else
-        return unix(paths)
+        return try forRuntimeDirectory(paths.runtime)
+        #endif
+    }
+
+    /// Selects one transport for every endpoint under a runtime directory.
+    /// The directory is passed explicitly so pathname boundary behavior can
+    /// be tested without consulting or creating the directory.
+    static func forRuntimeDirectory(_ directory: URL) throws -> DeviceEndpoints {
+        #if os(Windows)
+        return try loopback()
+        #else
+        let paths = ["qmp.sock", "qmp-aux.sock", "vnc.sock", "console.sock", "gdb.sock"]
+            .map { directory.appendingPathComponent($0).path }
+        guard paths.allSatisfy({ $0.utf8.count < unixSocketPathCapacity }) else {
+            return try loopback()
+        }
+        return DeviceEndpoints(qmp: .unix(paths[0]), qmpAux: .unix(paths[1]),
+                               vnc: .unix(paths[2]), console: .unix(paths[3]),
+                               gdb: .unix(paths[4]))
         #endif
     }
 }

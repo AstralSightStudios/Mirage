@@ -126,6 +126,19 @@ public struct LaunchPlan: Sendable {
 
     public static func make(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
                             library: MirageLibrary, qemu: URL) throws -> LaunchPlan {
+        try build(device: device, profile: profile, firmware: firmware, library: library,
+                  qemu: qemu, endpoints: nil)
+    }
+
+    /// Builds a launch plan using persisted or test-fixture endpoints.
+    static func make(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
+                     library: MirageLibrary, qemu: URL, endpoints: DeviceEndpoints) throws -> LaunchPlan {
+        try build(device: device, profile: profile, firmware: firmware, library: library,
+                  qemu: qemu, endpoints: endpoints)
+    }
+
+    private static func build(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
+                              library: MirageLibrary, qemu: URL, endpoints endpointOverride: DeviceEndpoints?) throws -> LaunchPlan {
         let paths = library.paths(for: device)
         let fwDir = library.firmwareDirectory(firmware.id)
         let ap = fwDir.appendingPathComponent("vela_ap.bin")
@@ -144,7 +157,7 @@ public struct LaunchPlan: Sendable {
             machine += ",battery-level=\(max(0, min(100, battery.level))),battery-charging=\(battery.charging ? "on" : "off")"
         }
 
-        let endpoints = try DeviceEndpoints.forHost(paths)
+        let endpoints = try endpointOverride ?? DeviceEndpoints.forHost(paths)
         var args = ["-M", machine, "-kernel", ap.path,
                     "-name", "Mirage: \(escape(device.name))",
                     "-display", "none",

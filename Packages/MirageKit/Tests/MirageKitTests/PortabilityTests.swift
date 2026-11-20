@@ -82,6 +82,66 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
     #expect(e.gdb.serverOption == "unix:\(paths.gdbSocket.path),server=on,wait=off")
 }
 
+@Test func unixSocketPathCapacityBoundarySelectsTransportForAllEndpoints() throws {
+    let capacity = DeviceEndpoints.unixSocketPathCapacity
+    let suffixes = ["qmp.sock", "qmp-aux.sock", "vnc.sock", "console.sock", "gdb.sock"]
+    let longestSuffix = suffixes.map { $0.utf8.count + 1 }.max()!
+
+    for expectedLongestPath in [capacity - 1, capacity, capacity + 1] {
+        let directoryLength = expectedLongestPath - longestSuffix
+        let directoryPath = "/" + String(repeating: "r", count: directoryLength - 1)
+        #expect(directoryPath.utf8.count + longestSuffix == expectedLongestPath)
+
+        let directory = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        let endpoints = try DeviceEndpoints.forRuntimeDirectory(directory)
+        let values = [endpoints.qmp, endpoints.qmpAux, endpoints.vnc,
+                      endpoints.console, endpoints.gdb]
+
+        if expectedLongestPath < capacity {
+            let expected = suffixes.map { QEMUEndpoint.unix(directory.appendingPathComponent($0).path) }
+            #expect(values == expected)
+        } else {
+            let ports = values.compactMap { endpoint -> Int? in
+                guard case .tcp(let port) = endpoint else { return nil }
+                return port
+            }
+            #expect(ports.count == 5)
+            #expect(Set(ports).count == 5)
+            if case .tcp(let vnc) = endpoints.vnc {
+                #expect((5900..<6000).contains(vnc))
+            } else {
+                Issue.record("VNC must use loopback TCP when any Unix path reaches sun_path capacity")
+            }
+        }
+    }
+
+    // This is the runtime directory fixed by the Q64GL isolated-run plan.
+    // Compute path lengths only; do not inspect or create the directory.
+    let isolatedRuntime = URL(fileURLWithPath:
+        "/private/var/folders/t1/v9t01g4j57vgxjkw587tnkvm0000gn/T/opencode/mirage-q64gl-run/Runtime/mirage-1b600659",
+        isDirectory: true)
+    let isolatedPaths = suffixes.map { isolatedRuntime.appendingPathComponent($0).path }
+    #expect(isolatedPaths.map { $0.utf8.count }.max() == 119)
+    let isolatedEndpoints = try DeviceEndpoints.forRuntimeDirectory(isolatedRuntime)
+    #expect([isolatedEndpoints.qmp, isolatedEndpoints.qmpAux, isolatedEndpoints.vnc,
+             isolatedEndpoints.console, isolatedEndpoints.gdb].allSatisfy {
+        if case .tcp = $0 { return true }
+        return false
+    })
+
+    let hostPaths = DevicePaths(root: URL(fileURLWithPath: "/fixture", isDirectory: true), shortID: "host")
+    let hostSocketPaths = suffixes.map { hostPaths.runtime.appendingPathComponent($0).path }
+    let hostRequiresTCP = hostSocketPaths.map { $0.utf8.count }.max()! >= capacity
+    let hostEndpoints = try DeviceEndpoints.forHost(hostPaths)
+    let hostValues = [hostEndpoints.qmp, hostEndpoints.qmpAux, hostEndpoints.vnc,
+                      hostEndpoints.console, hostEndpoints.gdb]
+    #expect(hostValues.allSatisfy { endpoint in
+        if hostRequiresTCP, case .tcp = endpoint { return true }
+        if !hostRequiresTCP, case .unix = endpoint { return true }
+        return false
+    })
+}
+
 @Test func loopbackEndpoints() throws {
     let e = try DeviceEndpoints.loopback()
     let ports = [e.qmp, e.qmpAux, e.vnc, e.console, e.gdb].map { ep -> Int in
