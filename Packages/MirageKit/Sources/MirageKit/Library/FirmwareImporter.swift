@@ -1,7 +1,7 @@
 import Foundation
 
 /// One-step import of an official full OTA package: a `.zip` / `.bin`
-/// archive (as published, a ZIP), or an already unpacked directory.
+/// archive (ZIP or indexed OTA container), or an already unpacked directory.
 public struct FirmwareImporter: Sendable {
     public let library: MirageLibrary
 
@@ -58,7 +58,10 @@ public struct FirmwareImporter: Sendable {
             }
             packageRoot = staging
         } else {
-            try await Self.unzip(source, into: staging, progress: progress)
+            let archive = staging.appendingPathExtension("zip")
+            defer { try? FileManager.default.removeItem(at: archive) }
+            let indexed = try IndexedOTA.prepare(source, as: archive)
+            try await Self.unzip(indexed ? archive : source, into: staging, progress: progress)
             packageRoot = try Self.findPackageRoot(in: staging)
         }
 
@@ -169,6 +172,89 @@ public struct FirmwareImporter: Sendable {
             n += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
         return n
+    }
+}
+
+/// Indexed OTA packages wrap single-file ZIPs; join them under their device paths
+/// so the same ZIP extractor can unpack the images and the /system tree.
+enum IndexedOTA {
+    static func prepare(_ source: URL, as archive: URL) throws -> Bool {
+        let fh = try FileHandle(forReadingFrom: source)
+        defer { try? fh.close() }
+        guard let magic = try fh.read(upToCount: 4), magic.count == 4,
+              magic.u32(0) == 0x7E5A_5A60 else { return false }
+        let data = try Data(contentsOf: source, options: .mappedIfSafe)
+        let invalid = MirageError.invalid("Invalid indexed OTA firmware package")
+        guard data.count >= 92 else { throw invalid }
+        let start = Int(data.u32(84)), size = Int(data.u32(88))
+        guard start >= 92, size >= 212, start <= data.count - size,
+              data.u32(start) == 0x7E5A_5A5A else { throw invalid }
+        let first = Int(data.u32(start + 84))
+        guard first >= 212, first <= size, (first - 84) % 128 == 0 else { throw invalid }
+        var output = Data(), directory = Data()
+        var names = Set<String>()
+        for record in stride(from: start + 80, to: start + first - 4, by: 128) {
+            try Task.checkCancellation()
+            let offset = Int(data.u32(record + 4)), length = Int(data.u32(record + 8))
+            let rawPath = data[(record + 12)..<(record + 128)]
+            guard offset >= first, length >= 22, offset <= size - length,
+                  let nul = rawPath.firstIndex(of: 0),
+                  let path = String(data: rawPath[..<nul], encoding: .utf8),
+                  path.hasPrefix("/"), !path.contains("\\"), !path.contains(":"), !path.contains("//"),
+                  !path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) else { throw invalid }
+            let leaf = String(path.split(separator: "/").last ?? "")
+            let name: String
+            if path.hasPrefix("/system/") { name = String(path.dropFirst()) }
+            else if leaf.hasPrefix("vela_"), leaf.hasSuffix(".bin") { name = leaf }
+            else { continue }
+            guard !path.hasSuffix("/"), names.insert(name).inserted else { throw invalid }
+            let zip = data.subdata(in: (start + offset)..<(start + offset + length))
+            guard let end = ZipDirectory.lastIndex(of: [0x50, 0x4B, 0x05, 0x06], in: zip),
+                  end + 22 <= zip.count, end + 22 + Int(zip.u16(end + 20)) == zip.count,
+                  zip.u16(end + 4) == 0, zip.u16(end + 6) == 0,
+                  zip.u16(end + 8) == 1, zip.u16(end + 10) == 1 else { throw invalid }
+            let cd = Int(zip.u32(end + 16)), cdSize = Int(zip.u32(end + 12))
+            guard cd >= 30, cd + cdSize == end, cdSize >= 46,
+                  zip.u32(0) == 0x0403_4B50, zip.u32(cd) == 0x0201_4B50,
+                  zip.u32(cd + 42) == 0,
+                  zip.u32(cd + 38) >> 16 & 0xF000 != 0xA000 else { throw invalid }
+            let localName = Int(zip.u16(26)), centralName = Int(zip.u16(cd + 28))
+            guard 30 + localName + Int(zip.u16(28)) <= cd,
+                  46 + centralName + Int(zip.u16(cd + 30)) + Int(zip.u16(cd + 32)) == cdSize,
+                  String(data: zip.subdata(in: 30..<(30 + localName)), encoding: .utf8) == leaf,
+                  String(data: zip.subdata(in: (cd + 46)..<(cd + 46 + centralName)), encoding: .utf8) == leaf,
+                  output.count <= Int(UInt32.max) else { throw invalid }
+            let filename = Data(name.utf8)
+            guard filename.count <= Int(UInt16.max) else { throw invalid }
+            var local = zip.subdata(in: 0..<30)
+            local.replaceSubrange(26..<28, with: le16(UInt16(filename.count)))
+            var central = zip.subdata(in: cd..<(cd + 46))
+            central.replaceSubrange(28..<30, with: le16(UInt16(filename.count)))
+            central.replaceSubrange(42..<46, with: ImageBuilder.le32(UInt32(output.count)))
+            output.append(local)
+            output.append(filename)
+            output.append(zip.subdata(in: (30 + localName)..<cd))
+            directory.append(central)
+            directory.append(filename)
+            directory.append(zip.subdata(in: (cd + 46 + centralName)..<end))
+        }
+        guard !names.isEmpty, names.count <= Int(UInt16.max),
+              output.count <= Int(UInt32.max), directory.count <= Int(UInt32.max) else { throw invalid }
+        var end = ImageBuilder.le32(0x0605_4B50)
+        end.append(contentsOf: [0, 0, 0, 0])
+        end.append(le16(UInt16(names.count)))
+        end.append(le16(UInt16(names.count)))
+        end.append(ImageBuilder.le32(UInt32(directory.count)))
+        end.append(ImageBuilder.le32(UInt32(output.count)))
+        end.append(contentsOf: [0, 0])
+        output.append(directory)
+        output.append(end)
+        try output.write(to: archive)
+        return true
+    }
+
+    private static func le16(_ value: UInt16) -> Data {
+        withUnsafeBytes(of: value.littleEndian) { Data($0) }
     }
 }
 
