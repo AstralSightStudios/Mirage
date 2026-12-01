@@ -313,6 +313,35 @@ public extension DeviceProfile {
         notes: "466x466 round AMOLED, Raydium touch, eMMC (GPT), crown = HOME, side button = DOWN.",
         builtin: true)
 
+    /// Xiaomi Watch S6 46mm: board "r62" (best1700, Cortex-M55 + TEE, cp and sensor cores).
+    static let r62 = DeviceProfile(
+        id: "r62",
+        name: "Xiaomi Watch S6 46mm",
+        family: .watch,
+        chip: "best1700",
+        qemuBoard: "r62",
+        productPrefixes: ["miwear.watch.r62"],
+        screen: .init(width: 480, height: 480, shape: .circle),
+        buttons: [
+            .init(id: "home", title: "Crown", qcode: "home", placement: .crown, symbol: "digitalcrown.horizontal.press"),
+            .init(id: "down", title: "Side Button", qcode: "pgdn", placement: .rightLower, symbol: "button.horizontal.top.press"),
+        ],
+        storage: .init(
+            mainNOR: false,
+            sensorNORSize: 0x40_0000,
+            emmc: .init(sizeGiB: 4,
+                        romfs: ["vendor", "system", "app", "health", "misc", "i18n", "font",
+                                "watchface", "quickapp", "cp_image", "audio_image", "sensor", "store"],
+                        blank: [.init(name: "nv", mib: 32), .init(name: "data", mib: 1024),
+                                .init(name: "userlog", mib: 64)]),
+            factory: .init(flash: .sensorNOR, offset: 0x3BF0 * 256, blockSize: 4096,
+                           blockCount: 64, ioSize: 256, diskVersion: 0x0002_0000)),
+        consoleUART: 0,
+        defaults: .init(didPrefix: "1700", psnPrefix: "QEMU1700"),
+        accent: "#5AC8F2",
+        notes: "480x480 round AMOLED (RM690F0), Hynitron CST9217 touch, SN220TU NFC, eMMC (GPT), 4 MiB sensor NOR.",
+        builtin: true)
+
     /// Xiaomi Smart Band 11: board "q66" (best1503), 212x520 panel.
     static let q66 = DeviceProfile(
         id: "q66",
@@ -458,5 +487,5 @@ public extension DeviceProfile {
         notes: "Panel 432x514 (rm690c0 driver), CST9317 touch on I2C5, SPI NAND (resource romfs + /data).",
         builtin: true)
 
-    static let builtins: [DeviceProfile] = [.p67, .q63, .q66, .n66, .o66, .n67, .p65, .q65]
+    static let builtins: [DeviceProfile] = [.p67, .q63, .r62, .q66, .n66, .o66, .n67, .p65, .q65]
 }
