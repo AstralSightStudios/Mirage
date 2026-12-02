@@ -31,6 +31,7 @@ Devices
   shutdown DEVICE
   screenshot DEVICE FILE.png
   view DEVICE [--blocks]             show and touch the screen in the terminal (Ctrl-q quits);
+                                     click hardware buttons or press 1..9 / c / s (C/S holds), Esc backs, u hides UI;
                                      kitty graphics, else (or with --blocks) half blocks
   tap DEVICE X Y                     touch the panel (pixels)
   swipe DEVICE X0 Y0 X1 Y1 [MS]

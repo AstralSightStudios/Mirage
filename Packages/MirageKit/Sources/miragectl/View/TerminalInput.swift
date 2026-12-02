@@ -3,6 +3,7 @@
 /// Keys the panel has no use for parse to nothing.
 enum Key: Equatable {
     case char(Character)
+    case escape
     case home
     case pageUp
     case pageDown
@@ -68,7 +69,7 @@ struct InputParser {
     /// Parses the token at `s`: its length and event. Nil if more bytes are needed.
     private static func token(_ b: [UInt8], _ s: Int, eof: Bool) -> (Int, InputEvent?)? {
         guard b[s] == 0x1B else { return plain(b, s, eof: eof) }
-        guard s + 1 < b.count else { return eof ? (1, nil) : nil }
+        guard s + 1 < b.count else { return eof ? (1, .key(.escape, Mods())) : nil }
         switch b[s + 1] {
         case UInt8(ascii: "["):
             return csi(b, s, eof: eof)
@@ -129,9 +130,13 @@ struct InputParser {
         let key: Key?
         switch b[end] {
         case UInt8(ascii: "u"):
-            // Private use area: keypad, media and modifier keys
-            key = field(0).flatMap { (57344...63743).contains($0) ? nil : UInt32(exactly: $0).flatMap(Unicode.Scalar.init) }
-                .map { .char(Character($0)) }
+            if field(0) == 27 {
+                key = .escape
+            } else {
+                // Private use area: keypad, media and modifier keys
+                key = field(0).flatMap { (57344...63743).contains($0) ? nil : UInt32(exactly: $0).flatMap(Unicode.Scalar.init) }
+                    .map { .char(Character($0)) }
+            }
         case UInt8(ascii: "~"):
             switch field(0) {
             case 1, 7: key = .home
