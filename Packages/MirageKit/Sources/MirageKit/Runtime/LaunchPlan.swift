@@ -148,7 +148,7 @@ public struct LaunchPlan: Sendable {
         var args = ["-M", machine, "-kernel", ap.path,
                     "-name", "Mirage: \(escape(device.name))",
                     "-display", "none",
-                    "-vnc", endpoints.vnc.vncOption,
+                    "-vnc", "\(endpoints.vnc.vncOption),share=force-shared",
                     "-qmp", endpoints.qmp.serverOption,
                     "-qmp", endpoints.qmpAux.serverOption,
                     "-monitor", "none",

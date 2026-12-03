@@ -39,9 +39,11 @@ public final class VNCClient: @unchecked Sendable {
         try await connect(.unix(path), timeout: timeout)
     }
 
-    public static func connect(_ endpoint: QEMUEndpoint, timeout: TimeInterval = 15) async throws -> VNCClient {
+    public static func connect(_ endpoint: QEMUEndpoint, timeout: TimeInterval = 15,
+                               onFrame: (@Sendable (Frame) -> Void)? = nil) async throws -> VNCClient {
         let s = try await StreamSocket.connect(endpoint, timeout: timeout)
         let c = VNCClient(socket: s)
+        if let onFrame { c.onFrame(onFrame) }
         try await runBlocking { try c.handshake() }
         return c
     }

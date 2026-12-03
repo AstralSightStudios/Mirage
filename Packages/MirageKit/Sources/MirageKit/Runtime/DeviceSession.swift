@@ -344,10 +344,21 @@ public final class DeviceSession {
 
     // MARK: Attach
 
+    /// Which QEMU sockets `attachIfRunning` opens.
+    public struct AttachChannels: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+
+        public static let qmp = AttachChannels(rawValue: 1 << 0)
+        public static let console = AttachChannels(rawValue: 1 << 1)
+        public static let vnc = AttachChannels(rawValue: 1 << 2)
+        public static let all: AttachChannels = [.qmp, .console, .vnc]
+    }
+
     /// Attaches to an emulator started elsewhere. Returns false when none
     /// runs for this device.
     @discardableResult
-    public func attachIfRunning() async -> Bool {
+    public func attachIfRunning(channels: AttachChannels = .all, preferAuxQMP: Bool = false) async -> Bool {
         guard state == .stopped, let device else { return false }
         let paths = library.paths(for: device)
         guard let record = RuntimeRecord.read(from: paths.runtimeFile) else { return false }
@@ -368,24 +379,31 @@ public final class DeviceSession {
         let endpoints = record.endpoints(paths)
         self.endpoints = endpoints
         watchExit(pid: record.pid)
-        // QEMU refuses a socket that already has its client (Mirage, another
-        // miragectl), so try each monitor once per round rather than waiting
-        // on a busy one; rounds only cover sockets a fresh boot has yet to open
         var q: QMPClient?
-        let deadline = Date().addingTimeInterval(1)
-        while true {
-            q = try? await QMPClient.connect(endpoints.qmp, timeout: 0)
-            if q == nil { q = try? await QMPClient.connect(endpoints.qmpAux, timeout: 0) }
-            if q != nil || Date() > deadline { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        if channels.contains(.qmp) {
+            // QEMU refuses or displaces an occupied monitor socket, so try each
+            // once per round; tools prefer qmpAux while Mirage holds qmp.
+            let qmpOrder = preferAuxQMP ? [endpoints.qmpAux, endpoints.qmp] : [endpoints.qmp, endpoints.qmpAux]
+            let deadline = Date().addingTimeInterval(1)
+            while true {
+                for endpoint in qmpOrder where q == nil {
+                    q = try? await QMPClient.connect(endpoint, timeout: 0)
+                }
+                if q != nil || Date() > deadline { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if let q {
+                adoptQMP(q)
+                if let s = try? await q.status(), !s.running { state = s.status == "paused" ? .paused : .running }
+            }
         }
-        if let q {
-            adoptQMP(q)
-            if let s = try? await q.status(), !s.running { state = s.status == "paused" ? .paused : .running }
+        if channels.contains(.console) {
+            // A monitor answering means QEMU's other sockets are open too
+            await attachConsole(endpoints, timeout: q != nil ? 0 : 5)
         }
-        // A monitor answering means QEMU's other sockets are open too
-        await attachConsole(endpoints, timeout: q == nil ? 5 : 0)
-        await attachScreen(endpoints)
+        if channels.contains(.vnc) {
+            await attachScreen(endpoints)
+        }
         return true
     }
 
@@ -436,12 +454,8 @@ public final class DeviceSession {
     }
 
     private func attachScreen(_ endpoints: DeviceEndpoints) async {
-        guard let v = try? await VNCClient.connect(endpoints.vnc, timeout: 10) else { return }
-        vnc = v
-        let size = v.size
-        screenSize = CGSize(width: size.width, height: size.height)
         let mailbox = frameMailbox
-        v.onFrame { [weak self] frame in
+        let handler: @Sendable (VNCClient.Frame) -> Void = { [weak self] frame in
             if mailbox.put(frame) {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -450,6 +464,12 @@ public final class DeviceSession {
                     }
                 }
             }
+        }
+        guard let v = try? await VNCClient.connect(endpoints.vnc, timeout: 10, onFrame: handler) else { return }
+        vnc = v
+        let size = v.size
+        if size.width > 0, size.height > 0 {
+            screenSize = CGSize(width: size.width, height: size.height)
         }
     }
 

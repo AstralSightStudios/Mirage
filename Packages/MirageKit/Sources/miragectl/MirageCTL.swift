@@ -110,9 +110,10 @@ final class ProgressLine: @unchecked Sendable {
 }
 
 @MainActor
-func session(for device: VirtualDevice, _ library: MirageLibrary) async -> DeviceSession {
+func session(for device: VirtualDevice, _ library: MirageLibrary,
+             channels: DeviceSession.AttachChannels = .all) async -> DeviceSession {
     let s = DeviceSession(deviceID: device.id, library: library)
-    await s.attachIfRunning()
+    await s.attachIfRunning(channels: channels, preferAuxQMP: true)
     return s
 }
 
@@ -282,7 +283,7 @@ func run() async throws {
         var d = device()
         if args.flags.contains("no-shell") { d.options.shell = false; try library.saveDevice(d) }
         let s = DeviceSession(deviceID: d.id, library: library)
-        if await s.attachIfRunning() { fail("\(d.name) is already running") }
+        if await s.attachIfRunning(channels: []) { fail("\(d.name) is already running") }
         try await s.start()
         print("started \(d.name): pid \(s.pid ?? 0)\(s.bluetoothPort.map { ", Bluetooth bridge 127.0.0.1:\($0)" } ?? "")")
         if d.options.shell {
@@ -298,7 +299,7 @@ func run() async throws {
 
     case "shutdown":
         let d = device()
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.qmp])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await s.shutdown()
         print("shut down \(d.name)")
@@ -306,7 +307,7 @@ func run() async throws {
     case "screenshot":
         let d = device()
         guard args.positional.count > 1 else { fail("missing FILE") }
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.vnc])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await waitForScreen(s)
         guard let png = s.screenshotPNG() else { fail("no screen") }
@@ -315,7 +316,7 @@ func run() async throws {
 
     case "view":
         let d = device()
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.vnc, .qmp])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await waitForScreen(s)
         guard s.latestFrame != nil else { fail("no screen") }
@@ -326,7 +327,12 @@ func run() async throws {
     case "tap", "swipe":
         let d = device()
         let n = args.positional.dropFirst().compactMap(Double.init)
-        let s = await session(for: d, library)
+        #if os(Windows)
+        let touchChannels: DeviceSession.AttachChannels = [.vnc, .qmp]
+        #else
+        let touchChannels: DeviceSession.AttachChannels = [.vnc]
+        #endif
+        let s = await session(for: d, library, channels: touchChannels)
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await waitForScreen(s)
         if cmd == "tap" {
@@ -351,13 +357,13 @@ func run() async throws {
     case "button":
         let d = device()
         guard args.positional.count > 1 else { fail("missing QCODE") }
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.qmp])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await s.press(args.positional[1], duration: Double(args.value("hold") ?? "0.12") ?? 0.12)
 
     case "battery":
         let d = device()
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.qmp])
         var state = d.options.battery ?? BatteryState()
         if s.state.isActive, let live = await s.refreshBattery() { state = live }
         let change = args.positional.count > 1 || args.flags.contains("charging") || args.flags.contains("discharging")
@@ -377,7 +383,7 @@ func run() async throws {
         let d = device()
         let command = args.positional.dropFirst().joined(separator: " ")
         guard !command.isEmpty else { fail("missing COMMAND") }
-        let s = await session(for: d, library)
+        let s = await session(for: d, library, channels: [.console])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         guard s.consoleConnected else { fail("the console is in use (Mirage holds it?)") }
         let out = try await s.execute(command, timeout: Double(args.value("timeout") ?? "15") ?? 15)
@@ -388,7 +394,8 @@ func run() async throws {
         let pos = Array(args.positional.dropFirst())
         guard let d = pos.first.flatMap({ library.findDevice($0) }) else { fail("missing or unknown DEVICE") }
         guard let profile = library.profile(d.profileID) else { fail("no profile \(d.profileID)") }
-        let s = await session(for: d, library)
+        let needConsole = sub != "volumes" && pos.count >= 2 && pos[1] == "live"
+        let s = await session(for: d, library, channels: needConsole ? [.console] : [])
         if sub == "volumes" {
             if s.state.isActive { print("live       /        the running device's file tree (NSH)") }
             for v in DeviceFiles.volumes(of: d, profile: profile, library: library) {
