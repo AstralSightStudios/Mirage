@@ -321,8 +321,7 @@ struct DeviceGlyph: View {
                 }
             Group {
                 if let screen = profile?.screen {
-                    // The device family does not determine the panel shape:
-                    // REDMI watches have rectangular screens, unlike Watch S5/S6.
+                    // 根据实际尺寸绘制屏幕形状
                     let scale = size * 0.62 / CGFloat(max(screen.width, screen.height, 1))
                     let width = CGFloat(screen.width) * scale
                     let height = CGFloat(screen.height) * scale
