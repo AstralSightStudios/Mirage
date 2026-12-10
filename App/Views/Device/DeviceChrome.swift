@@ -320,17 +320,30 @@ struct DeviceGlyph: View {
                         .strokeBorder(active ? accent.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1)
                 }
             Group {
-                if profile?.family == .band {
-                    Superellipse(cornerRadius: size * 0.12)
-                        .fill(Color.black)
-                        .overlay(Superellipse(cornerRadius: size * 0.12)
-                            .strokeBorder(active ? accent : Color(white: 0.55), lineWidth: 1))
-                        .frame(width: size * 0.42, height: size * 0.62)
+                if let screen = profile?.screen {
+                    // The device family does not determine the panel shape:
+                    // REDMI watches have rectangular screens, unlike Watch S5/S6.
+                    let scale = size * 0.62 / CGFloat(max(screen.width, screen.height, 1))
+                    let width = CGFloat(screen.width) * scale
+                    let height = CGFloat(screen.height) * scale
+                    let stroke = active ? accent : Color(white: 0.55)
+                    if screen.shape == .circle {
+                        Circle()
+                            .fill(Color.black)
+                            .overlay(Circle().strokeBorder(stroke, lineWidth: 1))
+                            .frame(width: width, height: height)
+                    } else {
+                        let radius = CGFloat(screen.cornerRadius) * scale
+                        Superellipse(cornerRadius: radius)
+                            .fill(Color.black)
+                            .overlay(Superellipse(cornerRadius: radius)
+                                .strokeBorder(stroke, lineWidth: 1))
+                            .frame(width: width, height: height)
+                    }
                 } else {
-                    Circle()
-                        .fill(Color.black)
-                        .overlay(Circle().strokeBorder(active ? accent : Color(white: 0.55), lineWidth: 1))
-                        .frame(width: size * 0.58, height: size * 0.58)
+                    Image(systemName: "questionmark")
+                        .font(.system(size: size * 0.4, weight: .medium))
+                        .foregroundStyle(Color(white: 0.55))
                 }
             }
         }
