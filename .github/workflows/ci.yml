@@ -46,12 +46,14 @@ jobs:
       run:
         # bash is not supported by gha-setup-swift on Windows
         shell: pwsh
+        working-directory: Mirage
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: false
-      - name: Check out the AstroBox modules
-        run: git submodule update --init --depth 1 External/AstroBox/modules/core External/AstroBox/modules/bluetooth External/AstroBox/modules/frontbridge External/AstroBox/modules/pb External/AstroBox/modules/vivo_msgpack External/AstroBox/plugins/btclassic-spp
+          path: Mirage
+      - name: Check out sibling AstroBox-NG
+        uses: ./Mirage/.github/actions/checkout-astrobox
       - name: Setup VS Dev Environment
         uses: seanmiddleditch/gha-setup-vsdevenv@v5
       - name: Setup Swift
@@ -70,7 +72,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: qemu-windows
-          path: dist/Mirage/qemu
+          path: Mirage/dist/Mirage/qemu
       - name: Package
         run: |
           $dist = "dist/Mirage"
@@ -89,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Mirage-windows-x64
-          path: dist
+          path: Mirage/dist
 
   linux:
     runs-on: ubuntu-24.04
@@ -109,13 +111,18 @@ jobs:
   # the shipped macOS app: native SwiftUI (Mirage.xcodeproj), QEMU bundled
   macos:
     runs-on: macos-26
+    defaults:
+      run:
+        working-directory: Mirage
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: false
-      - name: Check out the submodules
-        run: |
-          git submodule update --init --depth 1 External/qemu-miwear External/AstroBox/modules/core External/AstroBox/modules/bluetooth External/AstroBox/modules/frontbridge External/AstroBox/modules/pb External/AstroBox/modules/vivo_msgpack External/AstroBox/plugins/btclassic-spp
+          path: Mirage
+      - name: Check out sibling AstroBox-NG
+        uses: ./Mirage/.github/actions/checkout-astrobox
+      - name: Check out qemu-miwear
+        run: git submodule update --init --depth 1 External/qemu-miwear
       - name: Select the newest Xcode
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
@@ -138,4 +145,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Mirage-macOS
-          path: dist/Mirage-macOS.zip
+          path: Mirage/dist/Mirage-macOS.zip

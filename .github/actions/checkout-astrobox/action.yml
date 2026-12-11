@@ -1,0 +1,47 @@
+name: Check out companion sources
+description: Check out fixed AstroBox-NG revisions beside Mirage for companion builds.
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG
+        ref: ef15b13bc5cd8b76d994c94eb88335387031e87c
+        path: AstroBox-NG
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Module-Core
+        ref: a7cf2f58dd184d1c7d37f92b101c2e9e53c6ff69
+        path: AstroBox-NG/src-tauri/modules/core
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Module-Bluetooth
+        ref: 05c0cd724a38b6aeb5d1c547b3a2a97d336eca2e
+        path: AstroBox-NG/src-tauri/modules/bluetooth
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Module-FrontBridge
+        ref: 50157cb7addf46f195ea8cb9cfd658dba773f2fc
+        path: AstroBox-NG/src-tauri/modules/frontbridge
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Module-Pb
+        ref: 03a92010056dd41af114f6f46fd612104b27bd7b
+        path: AstroBox-NG/src-tauri/modules/pb
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Module-Vivo-MsgPack
+        ref: baa814b3d90454c127008a85ac307acf92b4914f
+        path: AstroBox-NG/src-tauri/modules/vivo_msgpack
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: AstralSightStudios/AstroBox-NG-Plugin-BtClassicSpp
+        ref: 32d22e5bbccb7ced85912cfce746377da352d6a2
+        path: AstroBox-NG/src-tauri/plugins/btclassic-spp
+        persist-credentials: false
