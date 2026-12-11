@@ -3,12 +3,18 @@ description: Check out fixed AstroBox-NG revisions beside Mirage for companion b
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v4
-      with:
-        repository: AstralSightStudios/AstroBox-NG
-        ref: ef15b13bc5cd8b76d994c94eb88335387031e87c
-        path: AstroBox-NG
-        persist-credentials: false
+    - name: Check out AstroBox-NG base
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ASTROBOX_REF: ef15b13bc5cd8b76d994c94eb88335387031e87c
+      run: |
+        # Legacy gitlinks without .gitmodules break checkout's recursive auth cleanup.
+        # This public repository can be fetched without configuring credentials.
+        git init AstroBox-NG
+        git -C AstroBox-NG remote add origin https://github.com/AstralSightStudios/AstroBox-NG.git
+        git -C AstroBox-NG fetch --depth 1 origin "$ASTROBOX_REF"
+        git -C AstroBox-NG checkout --detach FETCH_HEAD
     - uses: actions/checkout@v4
       with:
         repository: AstralSightStudios/AstroBox-NG-Module-Core
