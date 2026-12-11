@@ -250,6 +250,7 @@ private struct WorkspaceTileView: View {
                 .fixedSize(horizontal: fixedName, vertical: false)
                 .help(device.name)
             Spacer(minLength: 4)
+            AstroBoxHandoffButton(deviceID: device.id, compact: true)
             ForEach(profile.buttons) { b in
                 Button {
                     Task { await session.press(b.qcode) }
@@ -286,6 +287,8 @@ private struct WorkspaceTileView: View {
             session.state.isActive ? model.shutdown(device.id) : model.boot(device.id)
         }
         Button("Restart") { model.restart(device.id) }.disabled(!session.state.isActive)
+        Button("使用 AstroBox 连接") { model.connectUsingAstroBox(device.id) }
+            .disabled(!model.canSendToAstroBox(device.id))
         Divider()
         Button("Bring to Front") { model.workspace.click(device.id, extend: false) }
         Button("Remove from Workspace") { model.workspace.remove([device.id]) }

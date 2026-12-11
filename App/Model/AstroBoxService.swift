@@ -62,6 +62,7 @@ final class AstroBoxService {
     private(set) var loadingApps = false
 
     @ObservationIgnored private var pending: [UInt64: CheckedContinuation<Any, Error>] = [:]
+    @ObservationIgnored private var connectionGeneration: UInt64 = 0
 
     init() {
         state = AstroBoxFFI.available ? .idle : .unavailable
@@ -125,6 +126,8 @@ final class AstroBoxService {
     func connect(device: VirtualDevice, port: Int, stateDirectory: URL) async {
         guard isAvailable else { return }
         if state == .connected || state == .connecting { await disconnect() }
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
         lastError = nil
         deviceID = device.id
         state = .connecting
@@ -132,17 +135,31 @@ final class AstroBoxService {
         do {
             let r = try await call("connect", ["host": "127.0.0.1", "port": port, "authKey": device.binding.authKey,
                                                "stateDir": stateDirectory.path, "timeoutSecs": 180])
+            guard generation == connectionGeneration else { return }
             info = Self.parseInfo(r)
             state = .connected
             await refreshApps()
         } catch {
+            guard generation == connectionGeneration else { return }
             lastError = error.localizedDescription
             state = .idle
         }
     }
 
     func disconnect() async {
+        connectionGeneration &+= 1
         _ = try? await call("disconnect")
+        state = isAvailable ? .idle : .unavailable
+        info = nil
+        watchfaces = []
+        quickApps = []
+    }
+
+    /// 外部接管必须在内置连接释放成功后继续。
+    func releaseForExternalConnection(_ id: UUID) async throws {
+        guard deviceID == id, state == .connected || state == .connecting else { return }
+        connectionGeneration &+= 1
+        _ = try await call("disconnect")
         state = isAvailable ? .idle : .unavailable
         info = nil
         watchfaces = []

@@ -21,6 +21,8 @@ final class AppModel {
 
     let archive: ArchiveModel
     let astrobox = AstroBoxService()
+    private(set) var astroboxSendingDeviceID: UUID?
+    private(set) var astroboxSentSessions: [UUID: Date] = [:]
     /// The multi-device canvas.
     let workspace = WorkspaceModel()
 
@@ -112,6 +114,45 @@ final class AppModel {
     }
 
     var runningCount: Int { sessions.values.filter { $0.state.isActive }.count }
+
+    func canSendToAstroBox(_ id: UUID) -> Bool {
+        guard astroboxSendingDeviceID == nil, let session = sessions[id] else { return false }
+        return session.state == .running && session.bluetoothPort != nil
+    }
+
+    func isManagedByAstroBox(_ id: UUID) -> Bool {
+        guard let session = sessions[id], session.state.isActive,
+              let startedAt = session.startedAt else { return false }
+        return astroboxSentSessions[id] == startedAt
+    }
+
+    func resumeBuiltInCompanion(_ id: UUID) {
+        astroboxSentSessions[id] = nil
+    }
+
+    func connectUsingAstroBox(_ id: UUID) {
+        guard canSendToAstroBox(id), let session = sessions[id] else { return }
+        astroboxSendingDeviceID = id
+        Task {
+            defer { astroboxSendingDeviceID = nil }
+            do {
+                let pid = session.pid
+                let startedAt = session.startedAt
+                let preview = try session.astroboxConnectURL()
+                try AstroBoxConnectLink.checkHandler(for: preview)
+                try await astrobox.releaseForExternalConnection(id)
+                guard session.pid == pid, session.startedAt == startedAt else {
+                    throw MirageError.process("The emulator restarted during handoff; try again")
+                }
+                let url = try session.astroboxConnectURL()
+                try await AstroBoxConnectLink.open(url)
+                guard session.pid == pid, session.startedAt == startedAt, session.state.isActive else { return }
+                astroboxSentSessions[id] = startedAt
+            } catch {
+                report(error, "Couldn’t connect with AstroBox")
+            }
+        }
+    }
 
     private func attachRunning() async {
         for d in devices {

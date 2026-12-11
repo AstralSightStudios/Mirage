@@ -16,7 +16,11 @@ struct AppsTab: View {
         let session = model.session(device.id)
         let connected = ab.isConnected(device.id)
         VStack(alignment: .leading, spacing: 0) {
-            if !ab.isAvailable {
+            if model.isManagedByAstroBox(device.id) || model.astroboxSendingDeviceID == device.id {
+                Button("恢复内置管理") { model.resumeBuiltInCompanion(device.id) }
+                    .help("恢复前请先在 AstroBox 断开桥接")
+                    .disabled(model.astroboxSendingDeviceID != nil)
+            } else if !ab.isAvailable {
                 Unavailable(icon: "shippingbox", title: "Companion core not built",
                             text: "Build it with Scripts/build-companion-core.sh, then rebuild Mirage, to manage watchfaces and quick apps.")
             } else if !device.binding.bound {

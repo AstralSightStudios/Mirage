@@ -71,6 +71,20 @@ macOS/Linux 构建。运行需安装 Windows App Runtime 1.5；Win10 实机验�
 
 ---
 
+## 使用 AstroBox 连接
+
+启动设备后，在设备界面或工作区卡片点击「使用 AstroBox 连接」。需要安装支持此连接入口的 AstroBox 版本。
+
+Mirage 会释放目标设备的内置伴侣连接，通过以下链接传递本次运行的蓝牙桥地址、AuthKey 和设备 MAC：
+
+```text
+astrobox://mirage/connect?address=<host:port>&authkey=<32位十六进制密钥>&mac=<蓝牙MAC>
+```
+
+三个参数依次为 `address`、`authkey`、`mac`，由 URL 构造器编码。AstroBox 接入蓝牙桥后，仅连接指定 MAC 的设备。首次连接时，按模拟器画面的提示确认配对。
+
+连接进度和结果在 AstroBox 的 Mirage Connect 页面查看。每次只接入一台模拟器；连接另一台时会切换桥接。恢复 Mirage 内置应用管理前，应当先在 AstroBox 断开桥接。
+
 ## 许可证
 
 Mirage 项目遵循 AGPL-v3 许可证。引用的 QEMU 与 LittleFS 遵循各自的开源许可证（GPL-2.0 / BSD-3-Clause）。
