@@ -234,6 +234,7 @@ private struct Caption: View {
                 }
             }
             .padding(.top, 6)
+            AstroBoxHandoffButton(deviceID: device.id)
             if let err = session.lastError, session.state == .stopped {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
@@ -283,5 +284,28 @@ struct StatusLine: View {
         default: break
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+
+struct AstroBoxHandoffButton: View {
+    @Environment(AppModel.self) private var model
+    let deviceID: UUID
+    var compact = false
+
+    var body: some View {
+        Button {
+            model.connectUsingAstroBox(deviceID)
+        } label: {
+            if model.astroboxSendingDeviceID == deviceID {
+                ProgressView().controlSize(.small)
+            } else if compact {
+                Image(systemName: "arrow.up.forward.app")
+            } else {
+                Label("使用 AstroBox 连接", systemImage: "arrow.up.forward.app")
+            }
+        }
+        .disabled(!model.canSendToAstroBox(deviceID))
+        .help(model.isManagedByAstroBox(deviceID) ? "已发送到 AstroBox" : "使用 AstroBox 连接")
     }
 }

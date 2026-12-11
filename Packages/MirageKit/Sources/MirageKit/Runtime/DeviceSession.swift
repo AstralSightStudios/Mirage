@@ -72,6 +72,7 @@ public final class DeviceSession {
     @ObservationIgnored public private(set) var latestFrame: VNCClient.Frame?
     @ObservationIgnored private let frameMailbox = FrameMailbox()
     @ObservationIgnored private var userStopped = false
+    @ObservationIgnored private var connectionDevice: VirtualDevice?
 
     static var nshPlans: [String: NSHInjector.Plan] = [:]
 
@@ -140,6 +141,7 @@ public final class DeviceSession {
                 shell = .disabled
             }
             try launch(plan)
+            connectionDevice = device
             var d = device
             d.lastBootedAt = Date()
             if let port = plan.bluetoothPort { d.options.bluetoothPort = port }
@@ -263,6 +265,7 @@ public final class DeviceSession {
     }
 
     private func teardown() {
+        connectionDevice = nil
         bootTask?.cancel()
         bootTask = nil
         #if os(Windows)
@@ -373,6 +376,7 @@ public final class DeviceSession {
         startedAt = record.startedAt
         bluetoothPort = record.bluetoothPort
         commandLine = record.commandLine
+        connectionDevice = device
         shell = record.shell ? .unavailable : .disabled
         if let sp = record.shellPID { shell = .ready(pid: sp) }
         state = .running
@@ -481,6 +485,15 @@ public final class DeviceSession {
     }
 
     // MARK: Input & output
+
+    public func astroboxConnectURL() throws -> URL {
+        guard state == .running, let port = bluetoothPort,
+              let device = connectionDevice, let commandLine else {
+            throw MirageError.process("Boot the device with its Bluetooth bridge enabled first")
+        }
+        return try AstroBoxConnectLink.running(device: device, port: port, commandLine: commandLine,
+            credentials: library.paths(for: device).astrobox.appendingPathComponent("credentials.json")).url
+    }
 
     public func sendConsole(_ data: Data) {
         console?.send(data)
