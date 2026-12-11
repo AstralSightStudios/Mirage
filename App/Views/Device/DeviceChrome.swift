@@ -321,7 +321,7 @@ struct DeviceGlyph: View {
                 }
             Group {
                 if let screen = profile?.screen {
-                    // 根据实际尺寸绘制屏幕形状
+                    // Draw ICON by real size
                     let scale = size * 0.62 / CGFloat(max(screen.width, screen.height, 1))
                     let width = CGFloat(screen.width) * scale
                     let height = CGFloat(screen.height) * scale
