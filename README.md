@@ -63,7 +63,7 @@
 .\Scripts\build-windows.ps1 -c release
 ```
 
-companion core 使用同级 `AstroBox-NG` 的组件源码，路径见 `AstroBoxBridge/Cargo.toml`。
+companion core 使用仓库内 `External/AstroBox` 的固定版本子模块；构建前先运行 `git submodule update --init --recursive`。
 
 Windows 构建脚本自动应用 `Scripts/Patches/` 中的 WinUI 补丁，修复主线程初始化、窗口与对话框
 生命周期、文件夹选择及 Win10 缺少 Win11 包依赖 API 时的加载问题。补丁可重复应用，不影响
