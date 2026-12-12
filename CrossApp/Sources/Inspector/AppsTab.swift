@@ -15,7 +15,10 @@ struct AppsTab: View {
         let session = model.session(device.id)
         let connected = ab.isConnected(device.id)
         VStack(alignment: .leading, spacing: 0) {
-            if !ab.isAvailable {
+            if model.isManagedByAstroBox(device.id) || model.astroboxSendingDeviceID == device.id {
+                Button("恢复内置管理") { model.resumeBuiltInCompanion(device.id) }
+                    .disabled(model.astroboxSendingDeviceID != nil)
+            } else if !ab.isAvailable {
                 unavailable("Companion core not built",
                             "This build of Mirage doesn’t include the companion core, so watchfaces and quick apps can’t be managed.")
             } else if !device.binding.bound {
@@ -68,7 +71,7 @@ struct AppsTab: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Install")
-                                Footnote(".rpk quick apps or watchface packages")
+                                Footnote(".canopus, .rpk quick apps, or watchface packages")
                             }
                             Spacer()
                             Button("Choose…") { choose() }
@@ -147,7 +150,7 @@ struct AppsTab: View {
         Task {
             guard let url = await chooseFile(title: "Install on \(device.name)", defaultButtonLabel: "Install") else { return }
             guard let kind = AstroBoxService.Kind.of(url) else {
-                model.report("Unsupported file", "\(url.lastPathComponent): install .rpk quick apps or watchface packages (.bin, .mwz).")
+                model.report("Unsupported file", "\(url.lastPathComponent): install .rpk quick apps, Canopus packages (.canopus), or watchface packages (.bin, .mwz).")
                 return
             }
             await model.astrobox.install(url, kind: kind)

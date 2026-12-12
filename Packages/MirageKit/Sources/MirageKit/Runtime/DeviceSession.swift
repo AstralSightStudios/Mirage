@@ -72,6 +72,7 @@ public final class DeviceSession {
     @ObservationIgnored public private(set) var latestFrame: VNCClient.Frame?
     @ObservationIgnored private let frameMailbox = FrameMailbox()
     @ObservationIgnored private var userStopped = false
+    @ObservationIgnored private var connectionDevice: VirtualDevice?
 
     static var nshPlans: [String: NSHInjector.Plan] = [:]
 
@@ -111,6 +112,8 @@ public final class DeviceSession {
     /// the screen attached in the background.
     public func start(qemu: URL? = nil) async throws {
         guard state == .stopped else { return }
+        // A CLI or another window may have booted it since this session opened.
+        if await attachIfRunning() { return }
         guard let device else { throw MirageError.notFound("Device not found") }
         guard let profile = library.profile(device.profileID) else {
             throw MirageError.notFound("Device profile \(device.profileID) does not exist")
@@ -138,6 +141,7 @@ public final class DeviceSession {
                 shell = .disabled
             }
             try launch(plan)
+            connectionDevice = device
             var d = device
             d.lastBootedAt = Date()
             if let port = plan.bluetoothPort { d.options.bluetoothPort = port }
@@ -241,7 +245,10 @@ public final class DeviceSession {
     }
 
     private func watchExit(pid: Int32) {
-        exitWatch = HostProcess.watchExit(pid) { [weak self] in self?.processExited() }
+        exitWatch = HostProcess.watchExit(pid) { [weak self] in
+            guard let self, self.pid == pid else { return }
+            self.processExited()
+        }
     }
 
     private func processExited() {
@@ -260,24 +267,33 @@ public final class DeviceSession {
     }
 
     private func teardown() {
+        connectionDevice = nil
         bootTask?.cancel()
         bootTask = nil
+        #if os(Windows)
+        pendingTouch?.cancel()
+        pendingTouch = nil
+        touchDown = false
+        #endif
         qmp?.close()
         vnc?.close()
         console?.close()
         qmp = nil
         vnc = nil
         console = nil
+        if let device, let pid {
+            let paths = library.paths(for: device)
+            // A different controller may already have started the next boot.
+            if RuntimeRecord.read(from: paths.runtimeFile)?.pid == pid {
+                try? FileManager.default.removeItem(at: paths.runtimeFile)
+                try? FileManager.default.removeItem(at: paths.runtime)
+            }
+        }
         process = nil
         pid = nil
         endpoints = nil
         consoleConnected = false
         battery = nil
-        if let device {
-            let paths = library.paths(for: device)
-            try? FileManager.default.removeItem(at: paths.runtimeFile)
-            try? FileManager.default.removeItem(at: paths.runtime)
-        }
         if case .injecting = shell { shell = .unavailable }
         state = .stopped
     }
@@ -333,10 +349,21 @@ public final class DeviceSession {
 
     // MARK: Attach
 
+    /// Which QEMU sockets `attachIfRunning` opens.
+    public struct AttachChannels: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+
+        public static let qmp = AttachChannels(rawValue: 1 << 0)
+        public static let console = AttachChannels(rawValue: 1 << 1)
+        public static let vnc = AttachChannels(rawValue: 1 << 2)
+        public static let all: AttachChannels = [.qmp, .console, .vnc]
+    }
+
     /// Attaches to an emulator started elsewhere. Returns false when none
     /// runs for this device.
     @discardableResult
-    public func attachIfRunning() async -> Bool {
+    public func attachIfRunning(channels: AttachChannels = .all, preferAuxQMP: Bool = false) async -> Bool {
         guard state == .stopped, let device else { return false }
         let paths = library.paths(for: device)
         guard let record = RuntimeRecord.read(from: paths.runtimeFile) else { return false }
@@ -344,23 +371,45 @@ public final class DeviceSession {
             try? FileManager.default.removeItem(at: paths.runtimeFile)
             return false
         }
+        lastError = nil
+        exitStatus = nil
+        userStopped = false
         pid = record.pid
         startedAt = record.startedAt
         bluetoothPort = record.bluetoothPort
         commandLine = record.commandLine
+        connectionDevice = device
         shell = record.shell ? .unavailable : .disabled
         if let sp = record.shellPID { shell = .ready(pid: sp) }
         state = .running
         let endpoints = record.endpoints(paths)
         self.endpoints = endpoints
         watchExit(pid: record.pid)
-        let connections = await RuntimeEndpointConnector.connect(endpoints)
-        if let q = connections.qmp {
-            adoptQMP(q)
-            if let s = try? await q.status(), !s.running { state = s.status == "paused" ? .paused : .running }
+        var q: QMPClient?
+        if channels.contains(.qmp) {
+            // QEMU refuses or displaces an occupied monitor socket, so try each
+            // once per round; tools prefer qmpAux while Mirage holds qmp.
+            let qmpOrder = preferAuxQMP ? [endpoints.qmpAux, endpoints.qmp] : [endpoints.qmp, endpoints.qmpAux]
+            let deadline = Date().addingTimeInterval(1)
+            while true {
+                for endpoint in qmpOrder where q == nil {
+                    q = try? await QMPClient.connect(endpoint, timeout: 0)
+                }
+                if q != nil || Date() > deadline { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if let q {
+                adoptQMP(q)
+                if let s = try? await q.status(), !s.running { state = s.status == "paused" ? .paused : .running }
+            }
         }
-        attachConsole(connections.console)
-        attachScreen(connections.vnc)
+        if channels.contains(.console) {
+            // A monitor answering means QEMU's other sockets are open too
+            await attachConsole(endpoints, timeout: q != nil ? 0 : 5)
+        }
+        if channels.contains(.vnc) {
+            await attachScreen(endpoints)
+        }
         return true
     }
 
@@ -394,8 +443,8 @@ public final class DeviceSession {
         if state == .injectingShell { state = .running }
     }
 
-    private func attachConsole(_ connection: ConsoleConnection?) {
-        guard let c = connection else { return }
+    private func attachConsole(_ endpoints: DeviceEndpoints, timeout: TimeInterval = 5) async {
+        guard let c = try? await ConsoleConnection.connect(endpoints.console, timeout: timeout) else { return }
         console = c
         consoleConnected = true
         c.start(onData: { [weak self] data in
@@ -410,13 +459,9 @@ public final class DeviceSession {
         for h in consoleObservers.values { h(data) }
     }
 
-    private func attachScreen(_ connection: VNCClient?) {
-        guard let v = connection else { return }
-        vnc = v
-        let size = v.size
-        screenSize = CGSize(width: size.width, height: size.height)
+    private func attachScreen(_ endpoints: DeviceEndpoints) async {
         let mailbox = frameMailbox
-        v.onFrame { [weak self] frame in
+        let handler: @Sendable (VNCClient.Frame) -> Void = { [weak self] frame in
             if mailbox.put(frame) {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -425,6 +470,12 @@ public final class DeviceSession {
                     }
                 }
             }
+        }
+        guard let v = try? await VNCClient.connect(endpoints.vnc, timeout: 10, onFrame: handler) else { return }
+        vnc = v
+        let size = v.size
+        if size.width > 0, size.height > 0 {
+            screenSize = CGSize(width: size.width, height: size.height)
         }
     }
 
@@ -436,6 +487,15 @@ public final class DeviceSession {
     }
 
     // MARK: Input & output
+
+    public func astroboxConnectURL() throws -> URL {
+        guard state == .running, let port = bluetoothPort,
+              let device = connectionDevice, let commandLine else {
+            throw MirageError.process("Boot the device with its Bluetooth bridge enabled first")
+        }
+        return try AstroBoxConnectLink.running(device: device, port: port, commandLine: commandLine,
+            credentials: library.paths(for: device).astrobox.appendingPathComponent("credentials.json")).url
+    }
 
     public func sendConsole(_ data: Data) {
         console?.send(data)
@@ -471,9 +531,41 @@ public final class DeviceSession {
         return NSHOutput.body(text, command: command)
     }
 
+    #if os(Windows)
+    @ObservationIgnored private var pendingTouch: Task<Void, Never>?
+    @ObservationIgnored private var touchDown = false
+    #endif
+
     /// Finger at panel pixel coordinates.
     public func touch(x: Int, y: Int, down: Bool) {
+        #if os(Windows)
+        // Keep Windows pointer events ordered on the session's QMP connection.
+        // A short sampling interval lets the emulated touch IRQ complete even
+        // when the host sends a press and release in the same message batch.
+        guard let qmp, let size = screenSize else { return }
+        let previous = pendingTouch
+        let transition = touchDown != down
+        touchDown = down
+        let normalizedX = Double(x) / max(size.width - 1, 1)
+        let normalizedY = Double(y) / max(size.height - 1, 1)
+        // WinUI's idle run-loop tick can exceed the 500 ms double-tap window.
+        // QMP socket I/O is thread-safe and does not require the UI actor.
+        pendingTouch = Task.detached {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            // WinUI can coalesce the last move into pointerReleased. Zinitix
+            // reports UP at its last sampled DOWN coordinate, so deliver the
+            // release position as motion before lifting the finger.
+            if transition && !down {
+                try? await qmp.touch(x: normalizedX, y: normalizedY, down: nil)
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            try? await qmp.touch(x: normalizedX, y: normalizedY, down: down)
+            if transition { try? await Task.sleep(nanoseconds: 60_000_000) }
+        }
+        #else
         vnc?.pointer(x: x, y: y, pressed: down)
+        #endif
     }
 
     public func button(_ qcode: String, down: Bool) async {

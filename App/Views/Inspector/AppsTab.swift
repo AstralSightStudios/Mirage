@@ -16,7 +16,11 @@ struct AppsTab: View {
         let session = model.session(device.id)
         let connected = ab.isConnected(device.id)
         VStack(alignment: .leading, spacing: 0) {
-            if !ab.isAvailable {
+            if model.isManagedByAstroBox(device.id) || model.astroboxSendingDeviceID == device.id {
+                Button("恢复内置管理") { model.resumeBuiltInCompanion(device.id) }
+                    .help("恢复前请先在 AstroBox 断开桥接")
+                    .disabled(model.astroboxSendingDeviceID != nil)
+            } else if !ab.isAvailable {
                 Unavailable(icon: "shippingbox", title: "Companion core not built",
                             text: "Build it with Scripts/build-companion-core.sh, then rebuild Mirage, to manage watchfaces and quick apps.")
             } else if !device.binding.bound {
@@ -71,12 +75,12 @@ struct AppsTab: View {
         }
     }
 
-    static let types: [UTType] = [UTType(filenameExtension: "rpk") ?? .data, UTType(filenameExtension: "mwz") ?? .data, .data]
+    static let types: [UTType] = [UTType(filenameExtension: "rpk") ?? .data, UTType(filenameExtension: "mwz") ?? .data, UTType(filenameExtension: "canopus") ?? .data, .data]
 
     private func install(_ urls: [URL]) {
         for url in urls {
             guard let kind = AstroBoxService.Kind.of(url) else {
-                model.report("Unsupported file", "\(url.lastPathComponent): install .rpk quick apps or watchface packages (.bin, .mwz).")
+                model.report("Unsupported file", "\(url.lastPathComponent): install .rpk quick apps, Canopus packages (.canopus), or watchface packages (.bin, .mwz).")
                 continue
             }
             let access = url.startAccessingSecurityScopedResource()
@@ -140,7 +144,7 @@ struct AppsTab: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Install")
-                    Text("Drop .rpk quick apps or watchface packages here").font(.caption).foregroundStyle(.secondary)
+                    Text("Drop .canopus, .rpk quick apps, or watchface packages here").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Choose…") { importing = true }.controlSize(.small)

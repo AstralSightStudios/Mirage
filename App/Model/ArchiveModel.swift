@@ -108,7 +108,8 @@ final class ArchiveModel {
                 model?.reload()
                 if createDevice { model?.newDevice(with: fw) }
             } catch {
-                model?.report(error, "Couldn’t download \(release.marketingName) \(release.version)")
+                let action = transfers[key]?.phase == .importing ? "import" : "download"
+                model?.report(error, "Couldn’t \(action) \(release.marketingName) \(release.version)")
             }
         }
     }

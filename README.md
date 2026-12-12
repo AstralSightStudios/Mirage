@@ -22,7 +22,7 @@
 - macOS 14.0+ (推荐 macOS 15+)
 - Xcode 16+
 - Rust 1.80+ (`cargo`)
-- Homebrew 工具：`brew install xcodegen`
+- Homebrew 工具：`brew install xcodegen glib pixman meson ninja pkgconf`
 
 ### 快速开始
 1. **初始化并拉取 Git 子模块**：
@@ -30,25 +30,60 @@
    git submodule update --init --recursive
    ```
 
-2. **生成 Xcode 工程并编译**：
+2. **编译 QEMU 模拟核心**：
+   ```bash
+   make qemu
+   ```
+   `Mirage.app` 的构建阶段会把 `qemu-system-arm` 及其动态库打包进应用。
+
+3. **生成 Xcode 工程并编译**：
    ```bash
    xcodegen generate
    xcodebuild -project Mirage.xcodeproj -scheme Mirage -configuration Debug build
    ```
 
-3. **运行**：
+4. **运行**：
    直接在 Xcode 打开 `Mirage.xcodeproj` 运行，或运行构建产物：
    ```bash
    open .build-xcode/Build/Products/Debug/Mirage.app
    ```
 
-4. **CLI 工具**：
+5. **CLI 工具**：
    也可以使用随附的命令行工具 `miragectl`：
    ```bash
    swift run --package-path Packages/MirageKit miragectl --help
    ```
 
+### Windows
+
+需要 Swift 6.3、MSVC Build Tools、Windows SDK 和 Rust。在 VS Developer PowerShell 中构建：
+
+```powershell
+.\Scripts\build-companion-core.ps1
+.\Scripts\build-windows.ps1 -c release
+```
+
+companion core 使用同级 `AstroBox-NG` 的组件源码，路径见 `AstroBoxBridge/Cargo.toml`。
+
+Windows 构建脚本自动应用 `Scripts/Patches/` 中的 WinUI 补丁，修复主线程初始化、窗口与对话框
+生命周期、文件夹选择及 Win10 缺少 Win11 包依赖 API 时的加载问题。补丁可重复应用，不影响
+macOS/Linux 构建。运行需安装 Windows App Runtime 1.5；Win10 实机验证仍待完成。
+
 ---
+
+## 使用 AstroBox 连接
+
+启动设备后，在设备界面或工作区卡片点击「使用 AstroBox 连接」。需要安装支持此连接入口的 AstroBox 版本。
+
+Mirage 会释放目标设备的内置伴侣连接，通过以下链接传递本次运行的蓝牙桥地址、AuthKey 和设备 MAC：
+
+```text
+astrobox://mirage/connect?address=<host:port>&authkey=<32位十六进制密钥>&mac=<蓝牙MAC>
+```
+
+三个参数依次为 `address`、`authkey`、`mac`，由 URL 构造器编码。AstroBox 接入蓝牙桥后，仅连接指定 MAC 的设备。首次连接时，按模拟器画面的提示确认配对。
+
+连接进度和结果在 AstroBox 的 Mirage Connect 页面查看。每次只接入一台模拟器；连接另一台时会切换桥接。恢复 Mirage 内置应用管理前，应当先在 AstroBox 断开桥接。
 
 ## 许可证
 

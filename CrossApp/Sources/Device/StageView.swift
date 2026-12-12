@@ -37,6 +37,10 @@ struct StageView: View {
                     Button("1.5×") { zoom = 1.5 }
                     Button("2×") { zoom = 2.0 }
                 }
+                Button(model.astroboxSendingDeviceID == device.id ? "正在发送…" : "使用 AstroBox 连接") {
+                    model.connectUsingAstroBox(device.id)
+                }
+                .disabled(!model.canSendToAstroBox(device.id))
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
