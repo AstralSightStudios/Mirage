@@ -115,6 +115,12 @@ import Testing
     #expect(readBack == props)
 }
 
+@Test func watchS5DataPartition() throws {
+    let emmc = try #require(DeviceProfile.q63.storage.emmc)
+    #expect(emmc.sizeGiB == 4)
+    #expect(emmc.blank.first { $0.name == "data" }?.mib == 2048)
+}
+
 @Test func q65NANDGeometry() {
     guard let nand = DeviceProfile.q65.storage.nand else {
         #expect(Bool(false), "q65 profile missing nand spec")

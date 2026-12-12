@@ -303,7 +303,8 @@ public extension DeviceProfile {
             emmc: .init(sizeGiB: 4,
                         romfs: ["vendor", "system", "app", "health", "misc", "i18n", "font",
                                 "watchface", "quickapp", "cp_image", "audio_image", "sensor", "store"],
-                        blank: [.init(name: "nv", mib: 32), .init(name: "data", mib: 1024),
+                        // S5 firmware requires 1 GiB free on /data before accepting a quick app.
+                        blank: [.init(name: "nv", mib: 32), .init(name: "data", mib: 2048),
                                 .init(name: "userlog", mib: 64)]),
             factory: .init(flash: .sensorNOR, offset: 0x7800 * 256, blockSize: 4096,
                            blockCount: 64, ioSize: 256, diskVersion: 0x0002_0000)),
