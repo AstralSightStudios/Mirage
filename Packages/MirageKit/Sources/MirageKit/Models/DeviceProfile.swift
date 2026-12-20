@@ -351,7 +351,7 @@ public extension DeviceProfile {
         chip: "best1503",
         qemuBoard: "q66",
         productPrefixes: ["miwear.watch.q66"],
-        screen: .init(width: 212, height: 520, shape: .roundedRect, cornerRadius: 104),
+        screen: .init(width: 212, height: 520, shape: .roundedRect, cornerRadius: 106),
         buttons: [],
         storage: .init(
             mainNOR: true,
@@ -398,7 +398,7 @@ public extension DeviceProfile {
         chip: "best1503",
         qemuBoard: "o66",
         productPrefixes: ["miwear.watch.o66"],
-        screen: .init(width: 212, height: 520, shape: .roundedRect, cornerRadius: 104),
+        screen: .init(width: 212, height: 520, shape: .roundedRect, cornerRadius: 106),
         buttons: [],
         storage: .init(
             mainNOR: true,
