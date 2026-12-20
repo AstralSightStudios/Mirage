@@ -203,7 +203,13 @@ private final class ReplacementBarrier: @unchecked Sendable {
     private let started = DispatchSemaphore(value: 0)
     private let releaseGate = DispatchSemaphore(value: 0)
     func pause() { started.signal(); releaseGate.wait() }
-    func wait() -> Bool { started.wait(timeout: .now() + 5) == .success }
+    func waitUntilPaused() async -> Bool {
+        for _ in 0..<500 {
+            if started.wait(timeout: .now()) == .success { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return false
+    }
     func release() { releaseGate.signal() }
 }
 
@@ -269,9 +275,9 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
 
 @MainActor
 @Test func testFileBrowserOfflineOperationsHoldLocksAndReResolveVolume() async throws {
-    let nand = NANDSpec(pageSize: 512, oobSize: 16, pagesPerBlock: 4, blocks: 4,
-                        resourceImage: "resource.rom", resourceFirstPage: 0, resourcePages: 2,
-                        dataPages: 12, dataStartPage: 4)
+    let nand = NANDSpec(pageSize: 2048, oobSize: 16, pagesPerBlock: 4, blocks: 64,
+                        resourceImage: "resource.rom", resourceFirstPage: 0, resourcePages: 4,
+                        dataPages: 252, dataStartPage: 4)
     let storage = StorageLayout(mainNOR: false, nand: nand,
                                 factory: .init(flash: .mainNOR, offset: 0, blockSize: 512,
                                                blockCount: 2, ioSize: 16, diskVersion: 0x00020000))
@@ -324,15 +330,19 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
 
     func pausedMutation(_ operation: String, _ action: @escaping () async -> Void) async {
         let work = Task { await action() }
-        let didPause = mutationBarrier.wait()
+        let didPause = await mutationBarrier.waitUntilPaused()
         #expect(didPause, "FileBrowser did not reach the \(operation) mutation barrier")
         if didPause { await assertOfflineLocksHold(fixture, replacement: sourceImage) }
         mutationBarrier.release()
         await work.value
+        if let alert = model.alert {
+            Issue.record("Unexpected alert after \(operation): \(alert.title): \(alert.message)")
+        }
     }
 
     let upload = fixture.root.appendingPathComponent("upload.txt")
     try Data("uploaded".utf8).write(to: upload)
+    #expect(browser.canWrite)
     await pausedMutation("write") { await browser.upload([upload]) }
     let downloaded = fixture.root.appendingPathComponent("downloaded", isDirectory: true)
     try FileManager.default.createDirectory(at: downloaded, withIntermediateDirectories: true)
@@ -357,7 +367,7 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
     let replacementGate = ReplacementBarrier()
     DeviceFiles.setTestingImageReplacementHook { replacementGate.pause() }
     let replaceWork = Task { await browser.replaceImage(with: sourceImage) }
-    let replacementPaused = replacementGate.wait()
+    let replacementPaused = await replacementGate.waitUntilPaused()
     #expect(replacementPaused)
     if replacementPaused { await assertOfflineLocksHold(fixture, replacement: sourceImage) }
     replacementGate.release()
@@ -398,7 +408,7 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
 
     let paths = fixture.library.paths(for: fixture.device)
     try FileManager.default.createDirectory(at: paths.runtime, withIntermediateDirectories: true)
-    let endpoints = DeviceEndpoints(qmp: .tcp(6201), qmpAux: .tcp(6202), vnc: .tcp(6203),
+    let endpoints = DeviceEndpoints(qmp: .tcp(6201), qmpAux: .tcp(6202), vnc: .tcp(5900),
                                     console: .tcp(6204), gdb: .tcp(6205))
     try RuntimeRecord(pid: getpid(), qemu: "/fixture/qemu", startedAt: Date(), bluetoothPort: nil,
                       shell: false, commandLine: "fixture", endpoints: endpoints, launchID: UUID())
