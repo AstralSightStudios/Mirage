@@ -325,7 +325,7 @@ private struct LaunchFixture {
         }
         #expect(option("-qmp", occurrence: 0) == endpoints.qmp.serverOption)
         #expect(option("-qmp", occurrence: 1) == endpoints.qmpAux.serverOption)
-        #expect(option("-vnc") == endpoints.vnc.vncOption)
+        #expect(option("-vnc") == endpoints.vnc.vncOption + ",share=force-shared")
         #expect(option("-chardev") == "socket,id=con,\(endpoints.console.chardevAddress),server=on,wait=off,logfile=\(LaunchPlan.escape(paths.consoleLog.path))")
 
         let record = RuntimeRecord(pid: 1, qemu: "/fixture/qemu-system-arm", startedAt: Date(timeIntervalSince1970: 0),
