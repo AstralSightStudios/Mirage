@@ -1,0 +1,81 @@
+{
+  "accent": "#F2A65A",
+  "builtin": false,
+  "buttons": [
+    {
+      "id": "home",
+      "placement": "crown",
+      "qcode": "home",
+      "symbol": "digitalcrown.horizontal.press",
+      "title": "Crown"
+    }
+  ],
+  "chip": "best1700",
+  "consoleUART": 0,
+  "defaults": {
+    "didPrefix": "1700",
+    "psnPrefix": "QEMU1700",
+    "sku": null
+  },
+  "family": "watch",
+  "id": "q64gl-q63-test",
+  "name": "Xiaomi Watch Q64 (Q64GL)",
+  "notes": "Local Q64GL emulator configuration; storage layout is not a physical flash specification.",
+  "productPrefixes": [
+    "miwear.watch.q64gl"
+  ],
+  "qemuBoard": "q64gl",
+  "screen": {
+    "width": 408,
+    "height": 480,
+    "shape": "roundedRect",
+    "cornerRadius": 94
+  },
+  "storage": {
+    "emmc": {
+      "blank": [
+        {
+          "mib": 32,
+          "name": "nv"
+        },
+        {
+          "mib": 1024,
+          "name": "data"
+        },
+        {
+          "mib": 64,
+          "name": "userlog"
+        }
+      ],
+      "romfs": [
+        "vendor",
+        "system",
+        "app",
+        "health",
+        "misc",
+        "i18n",
+        "font",
+        "watchface",
+        "quickapp",
+        "cp_image",
+        "audio_image",
+        "sensor"
+      ],
+      "sizeGiB": 4
+    },
+    "factory": {
+      "blockCount": 64,
+      "blockSize": 4096,
+      "diskVersion": 131072,
+      "flash": "sensorNOR",
+      "format": null,
+      "ioSize": 256,
+      "nameMax": 32,
+      "offset": 786432
+    },
+    "mainNOR": false,
+    "nand": null,
+    "sensorNORSize": 8388608
+  },
+  "uartCount": 3
+}

@@ -292,7 +292,17 @@ public struct DevicePaths: Sendable {
     /// Sockets live in a short per-device directory: unix socket paths are
     /// limited to 104 bytes and the library may be deep.
     public var runtime: URL {
-        URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let external = ProcessInfo.processInfo.environment["MIRAGE_Q64GL_LOCAL_ROOT"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let base: URL
+        if let external,
+           root.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path ==
+             external.appendingPathComponent("Library").standardizedFileURL.path {
+            base = external.appendingPathComponent("tmp", isDirectory: true)
+        } else {
+            base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        }
+        return base
             .appendingPathComponent("mirage-\(shortID)", isDirectory: true)
     }
 

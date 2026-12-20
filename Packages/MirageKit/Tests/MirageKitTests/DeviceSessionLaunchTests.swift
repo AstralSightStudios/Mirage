@@ -1144,6 +1144,22 @@ private func assertRuntimeSocket(_ url: URL) {
     #expect(try Data(contentsOf: paths.sensorNOR) == prepared.imageBytes)
 }
 
+@Test func launchPlanUsesSingleThreadTCGOnlyForQ64GL() throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.close() }
+    let endpoints = DeviceEndpoints(qmp: .tcp(6101), qmpAux: .tcp(6102), vnc: .tcp(5907),
+                                    console: .tcp(6103), gdb: .tcp(6104))
+    let q64gl = try fixture.launchPlan(endpoints: endpoints)
+    let accel = try #require(q64gl.arguments.firstIndex(of: "-accel"))
+    #expect(Array(q64gl.arguments.dropFirst(accel).prefix(2)) == ["-accel", "tcg,thread=single"])
+
+    var q63 = fixture.profile
+    q63.qemuBoard = "q63"
+    let other = try LaunchPlan.make(device: fixture.device, profile: q63, firmware: fixture.firmware,
+                                    library: fixture.library, qemu: q64gl.executable, endpoints: endpoints)
+    #expect(!other.arguments.contains("-accel"))
+}
+
 @Test func launchPlanArgumentsAndRuntimeRecordPreserveInjectedEndpoints() throws {
     let endpointsJSON: [String: String] = [
         "qmp": "tcp:6101",

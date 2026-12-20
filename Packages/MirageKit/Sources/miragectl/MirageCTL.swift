@@ -28,6 +28,7 @@ Devices
   erase DEVICE                       rebuild storage (keeps identity and keys)
   delete DEVICE
   boot DEVICE [--no-shell]           boot in the background
+  boot-q64gl-local DEVICE            boot an isolated local Q64GL library (see Q64GL.md)
   shutdown DEVICE
   screenshot DEVICE FILE.png
   view DEVICE [--blocks]             show and touch the screen in the terminal (Ctrl-q quits);
@@ -297,12 +298,16 @@ func run() async throws {
         try library.deleteDevice(d.id, whileHolding: launchLock)
         print("deleted \(d.name)")
 
-    case "boot":
+    case "boot", "boot-q64gl-local":
         var d = device()
         let s = DeviceSession(deviceID: d.id, library: library)
         if await s.attachIfRunning(channels: []) { fail("\(d.name) is already running") }
         let shellOverride: Bool? = args.flags.contains("no-shell") ? false : nil
-        try await s.start(shellOverride: shellOverride)
+        if cmd == "boot-q64gl-local" {
+            try await s.startLocalQ64GL()
+        } else {
+            try await s.start(shellOverride: shellOverride)
+        }
         print("started \(d.name): pid \(s.pid ?? 0)\(s.bluetoothPort.map { ", Bluetooth bridge 127.0.0.1:\($0)" } ?? "")")
         d = library.device(d.id) ?? d
         if d.options.shell {

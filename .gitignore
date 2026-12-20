@@ -19,3 +19,7 @@ mirageenv/
 .DS_Store
 *.swp
 *~
+
+# Local Q64GL runtime and build output
+q64gl-runtime/
+.build-q64*/

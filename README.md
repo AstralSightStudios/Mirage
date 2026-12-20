@@ -85,6 +85,10 @@ astrobox://mirage/connect?address=<host:port>&authkey=<32位十六进制密钥>&
 
 连接进度和结果在 AstroBox 的 Mirage Connect 页面查看。每次只接入一台模拟器；连接另一台时会切换桥接。恢复 Mirage 内置应用管理前，应当先在 AstroBox 断开桥接。
 
+## Q64GL 开发配置
+
+Xiaomi Watch Q64 的 Q64GL 本地实验配置、构建和隔离启动步骤见 [Q64GL.md](Q64GL.md)。
+
 ## 许可证
 
 Mirage 项目遵循 AGPL-v3 许可证。引用的 QEMU 与 LittleFS 遵循各自的开源许可证（GPL-2.0 / BSD-3-Clause）。

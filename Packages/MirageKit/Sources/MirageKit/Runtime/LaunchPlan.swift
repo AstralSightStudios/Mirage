@@ -167,6 +167,11 @@ public struct LaunchPlan: Sendable {
                     "-qmp", endpoints.qmpAux.serverOption,
                     "-monitor", "none",
                     "-chardev", "socket,id=con,\(endpoints.console.chardevAddress),server=on,wait=off,logfile=\(escape(paths.consoleLog.path))"]
+        if profile.qemuBoard == "q64gl" {
+            // Q64GL can stall before the UI when the guest cores run in
+            // parallel. Serialize TCG execution for this board only.
+            args += ["-accel", "tcg,thread=single"]
+        }
         for n in 0..<max(profile.uartCount, profile.consoleUART + 1) {
             args += ["-serial", n == profile.consoleUART ? "chardev:con" : "file:\(paths.uartLog(n).path)"]
         }
