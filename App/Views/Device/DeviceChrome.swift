@@ -398,6 +398,12 @@ struct Superellipse: InsettableShape, Sendable {
             return Path(drawRect)
         }
 
+        // At half the short side the two corners form a semicircle.
+        // Use the same circular caps for the panel, its bezel and the glyph.
+        if effectiveR >= min(w, h) / 2 - 0.001 {
+            return Capsule(style: .circular).path(in: drawRect)
+        }
+
         let n = exponent
         let invN2 = 2.0 / Double(n)
         let steps = 16

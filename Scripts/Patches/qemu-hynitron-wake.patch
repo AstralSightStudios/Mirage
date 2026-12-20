@@ -1,0 +1,22 @@
+--- a/hw/input/hynitron_ts.c
++++ b/hw/input/hynitron_ts.c
+@@ -580,15 +580,11 @@
+         return;
+     }
+     if (s->asleep) {
+-        /* Gesture sleep: the press/release pair is the wake gesture the guest
+-         * listens for. Once that gesture is out, the controller reports normal
+-         * touch points again, so the next tap reaches the UI instead of being
+-         * swallowed by a controller that never leaves sleep. */
++        /* A short drag or a stray release is not a wake gesture. Keep
++         * listening for taps until the guest acknowledges a gesture in
++         * hyn_ack() or resets the controller. Otherwise the sleeping
++         * Band 10 receives normal touch reports until its next ESD poll. */
+         hyn_gesture_sync(s, x, y);
+-        if (!s->btn && s->gesture == 0) {
+-            hyn_sleep(s, false, false);
+-            s->mode = HYN_MODE_NORMAL;
+-        }
+         return;
+     }
+     if (s->btn != s->btn_reported) {

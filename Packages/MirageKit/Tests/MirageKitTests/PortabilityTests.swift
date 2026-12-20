@@ -8,6 +8,15 @@ import Foundation
 import Testing
 @testable import MirageKit
 
+@Test func racetrackPanelsHaveSemicircularEnds() {
+    for profile in [DeviceProfile.n66, .o66, .q66] {
+        let screen = profile.screen
+        #expect(screen.shape == .roundedRect)
+        #expect(screen.cornerRadius == Double(screen.width) / 2)
+    }
+    #expect(DeviceProfile.n67.screen.cornerRadius == 48)
+}
+
 private func hex(_ bytes: some Sequence<UInt8>) -> String {
     bytes.map { String(format: "%02x", $0) }.joined()
 }

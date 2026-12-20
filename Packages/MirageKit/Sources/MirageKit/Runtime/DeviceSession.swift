@@ -160,10 +160,8 @@ public final class DeviceSession {
             } else {
                 state = .running
             }
-            let console = await RuntimeEndpointConnector.connectConsole(plan.endpoints.console, timeout: 5)
-            let vnc = await RuntimeEndpointConnector.connectVNC(plan.endpoints.vnc, timeout: 10)
-            attachConsole(console)
-            attachScreen(vnc)
+            await attachConsole(plan.endpoints)
+            await attachScreen(plan.endpoints)
         } catch {
             lastError = error.localizedDescription
             if let p = process, p.isRunning { p.terminate() }

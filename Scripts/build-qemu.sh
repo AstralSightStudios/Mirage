@@ -76,7 +76,7 @@ if [ ! -f build.ninja ]; then
         --disable-werror --disable-debug-info --enable-strip \
         "$@"
 fi
-make -j"$(sysctl -n hw.ncpu)" qemu-system-arm
+sh "$ROOT/Scripts/with-qemu-patches.sh" "$SRC" make -j"$(sysctl -n hw.ncpu)" qemu-system-arm
 if [ -n "$FINAL_BUILD" ]; then
     mkdir -p "$FINAL_BUILD"
     cp -f "$BUILD/qemu-system-arm" "$FINAL_BUILD/qemu-system-arm"
