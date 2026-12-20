@@ -31,9 +31,6 @@ private final class AppFixture {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mirage-app-tests-\(UUID().uuidString)", isDirectory: true)
         library = try MirageLibrary(root: root.appendingPathComponent("Library", isDirectory: true))
-        let nand = NANDSpec(pageSize: 512, oobSize: 16, pagesPerBlock: 4, blocks: 4,
-                            resourceImage: "resource.rom", resourceFirstPage: 0, resourcePages: 2,
-                            dataPages: 12, dataStartPage: 4)
         profile = DeviceProfile(
             id: "app-test-\(UUID().uuidString.lowercased())", name: "App fixture", family: .watch,
             chip: "best1700", qemuBoard: board, productPrefixes: [product],
@@ -294,13 +291,14 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
     let resourceVolume = try #require(browser.volumes.first(where: { $0.name == "resource" }))
     #expect(browser.source == .volume(dataVolume))
 
+    let pausedGate = gate
     func paused(_ operation: String, _ action: @escaping () async -> Void) async {
-        await gate.arm(operation)
+        await pausedGate.arm(operation)
         let work = Task { await action() }
-        let didPause = await gate.waitUntilPaused()
+        let didPause = await pausedGate.waitUntilPaused()
         #expect(didPause, "FileBrowser did not reach the \(operation) barrier")
         if didPause { await assertOfflineLocksHold(fixture, replacement: sourceImage) }
-        await gate.release()
+        await pausedGate.release()
         await work.value
     }
 
@@ -315,28 +313,42 @@ private func assertOfflineLocksHold(_ fixture: AppFixture, replacement: URL) asy
     await paused("read") { await browser.browseImage(romEntry) }
     #expect(browser.source == .image("resource.rom"))
     await browser.select(.volume(dataVolume))
+    #expect(browser.source == .volume(dataVolume))
+
+    // Mutations run against a staged copy of the real YAFFS image. The DEBUG
+    // hook fires before publication while the device/profile locks are held.
+    DeviceFiles.setTestingFileSystemFactory(nil)
+    let mutationBarrier = ReplacementBarrier()
+    DeviceFiles.setTestingOfflineMutationHook { _ in mutationBarrier.pause() }
+    defer { DeviceFiles.setTestingOfflineMutationHook(nil) }
+
+    func pausedMutation(_ operation: String, _ action: @escaping () async -> Void) async {
+        let work = Task { await action() }
+        let didPause = mutationBarrier.wait()
+        #expect(didPause, "FileBrowser did not reach the \(operation) mutation barrier")
+        if didPause { await assertOfflineLocksHold(fixture, replacement: sourceImage) }
+        mutationBarrier.release()
+        await work.value
+    }
 
     let upload = fixture.root.appendingPathComponent("upload.txt")
     try Data("uploaded".utf8).write(to: upload)
-    await paused("write") { await browser.upload([upload]) }
+    await pausedMutation("write") { await browser.upload([upload]) }
     let downloaded = fixture.root.appendingPathComponent("downloaded", isDirectory: true)
-    await paused("read") {
-        await browser.download([GuestEntry(name: "upload.txt", path: "/upload.txt",
-                                           isDirectory: false, size: 8)], to: downloaded)
-    }
+    try FileManager.default.createDirectory(at: downloaded, withIntermediateDirectories: true)
+    await browser.download([GuestEntry(name: "upload.txt", path: "/upload.txt",
+                                       isDirectory: false, size: 8)], to: downloaded)
     #expect(try Data(contentsOf: downloaded.appendingPathComponent("upload.txt")) == Data("uploaded".utf8))
     let saved = fixture.root.appendingPathComponent("saved.txt")
-    await paused("read") {
-        await browser.save(GuestEntry(name: "hello.txt", path: "/hello.txt", isDirectory: false, size: 5),
-                           as: saved)
-    }
-    #expect(try Data(contentsOf: saved) == Data("hello".utf8))
-    await paused("createDirectory") { await browser.createFolder("new-folder") }
-    await paused("rename") {
+    await browser.save(GuestEntry(name: "upload.txt", path: "/upload.txt",
+                                  isDirectory: false, size: 8), as: saved)
+    #expect(try Data(contentsOf: saved) == Data("uploaded".utf8))
+    await pausedMutation("createDirectory") { await browser.createFolder("new-folder") }
+    await pausedMutation("rename") {
         await browser.rename(GuestEntry(name: "upload.txt", path: "/upload.txt",
                                         isDirectory: false, size: 8), to: "renamed.txt")
     }
-    await paused("remove") {
+    await pausedMutation("remove") {
         await browser.delete([GuestEntry(name: "renamed.txt", path: "/renamed.txt",
                                          isDirectory: false, size: 8)])
     }
