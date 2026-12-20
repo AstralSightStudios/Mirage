@@ -301,8 +301,10 @@ func run() async throws {
         var d = device()
         let s = DeviceSession(deviceID: d.id, library: library)
         if await s.attachIfRunning(channels: []) { fail("\(d.name) is already running") }
-        try await s.start()
+        let shellOverride: Bool? = args.flags.contains("no-shell") ? false : nil
+        try await s.start(shellOverride: shellOverride)
         print("started \(d.name): pid \(s.pid ?? 0)\(s.bluetoothPort.map { ", Bluetooth bridge 127.0.0.1:\($0)" } ?? "")")
+        d = library.device(d.id) ?? d
         if d.options.shell {
             for _ in 0..<1200 {
                 if case .injecting = s.shell { try await Task.sleep(nanoseconds: 100_000_000) } else { break }

@@ -227,8 +227,13 @@ private func acceptsRuntimeRecordJSON(_ object: [String: Any]) -> Bool {
     let sessionSource = try String(contentsOf: repository
         .appendingPathComponent("Packages/MirageKit/Sources/MirageKit/Runtime/DeviceSession.swift"),
         encoding: .utf8)
+    let cliSource = try String(contentsOf: repository
+        .appendingPathComponent("Packages/MirageKit/Sources/miragectl/MirageCTL.swift"),
+        encoding: .utf8)
     #expect(!launchPlanSource.contains("public static func make(device:"))
     #expect(sessionSource.components(separatedBy: "LaunchPlan.make(").count - 1 == 1)
+    #expect(cliSource.contains("let shellOverride: Bool? = args.flags.contains(\"no-shell\") ? false : nil"))
+    #expect(cliSource.contains("try await s.start(shellOverride: shellOverride)"))
 }
 
 private final class EndpointFixture: @unchecked Sendable {

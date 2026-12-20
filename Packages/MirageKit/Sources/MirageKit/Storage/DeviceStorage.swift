@@ -339,9 +339,11 @@ public struct DeviceStorage: Sendable {
         #endif
     }
 
-    /// Returns a managed image path only for an explicit Finder-reveal action.
-    /// The image is opened and validated while the device/profile locks are held.
-    public func offlineImageURLForReveal(deviceID: UUID, role: ImageFile.Role) throws -> URL {
+    /// Runs an explicit Finder-reveal action while the device/profile locks
+    /// are held, after opening and validating the managed image. The URL is
+    /// never returned outside this lock scope.
+    public func withOfflineImageURLForReveal<T>(deviceID: UUID, role: ImageFile.Role,
+                                               _ body: (URL) throws -> T) throws -> T {
         let context = try library.lockDeviceAndProfile(deviceID)
         defer { context.release() }
         try RuntimeOwnerGate.requireInactive(library: library, device: context.device,
@@ -367,7 +369,7 @@ public struct DeviceStorage: Sendable {
               (opened.st_mode & S_IFMT) == S_IFREG else {
             throw MirageError.io("\(role.title) image path changed or is not a regular file")
         }
-        return url
+        return try body(url)
         #else
         throw MirageError.invalid("Safe managed-image access is unavailable on this platform")
         #endif

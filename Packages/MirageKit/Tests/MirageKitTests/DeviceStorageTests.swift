@@ -202,6 +202,40 @@ private func rejectedInspection<T>(_ body: () async throws -> T) async -> Bool {
     #expect(try Data(contentsOf: paths.root.appendingPathComponent("device.json")) == metadataBytes)
 }
 
+@Test func offlineImageRevealRunsWhileDeviceAndProfileLocksAreHeld() throws {
+    let fixture = try VerificationFixture()
+    defer { fixture.close() }
+    let paths = fixture.library.paths(for: fixture.device)
+    let image = Data("managed NOR image".utf8)
+    try image.write(to: paths.nor)
+    let storage = DeviceStorage(library: fixture.library)
+
+    let callbackResult = try storage.withOfflineImageURLForReveal(
+        deviceID: fixture.device.id, role: .mainNOR
+    ) { url in
+        #expect(url == paths.nor)
+        #expect((try? Data(contentsOf: url)) == image)
+        var deviceLockBlocked = false
+        do {
+            let lock = try DeviceLaunchLock.acquire(for: paths)
+            lock.release()
+        } catch {
+            deviceLockBlocked = true
+        }
+        #expect(deviceLockBlocked)
+        var changed = fixture.profile
+        changed.name = "must not save during reveal"
+        var profileBlocked = false
+        do { try fixture.library.saveProfile(changed) } catch { profileBlocked = true }
+        #expect(profileBlocked)
+        return "revealed"
+    }
+    #expect(callbackResult == "revealed")
+
+    let activeLock = try DeviceLaunchLock.acquire(for: paths)
+    activeLock.release()
+}
+
 @Test func duplicateUsesOrderedSourceAndDestinationLocks() throws {
     let fixture = try VerificationFixture()
     defer { fixture.close() }

@@ -134,9 +134,8 @@ final class AppModel {
     func revealStorageImage(_ deviceID: UUID, role: DeviceStorage.ImageFile.Role,
                             reveal: (URL) -> Void) {
         do {
-            let url = try DeviceStorage(library: library).offlineImageURLForReveal(deviceID: deviceID,
-                                                                                  role: role)
-            reveal(url)
+            try DeviceStorage(library: library).withOfflineImageURLForReveal(
+                deviceID: deviceID, role: role, reveal)
         } catch {
             report(error, "Storage image is unavailable")
         }
