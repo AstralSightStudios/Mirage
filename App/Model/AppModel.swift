@@ -14,6 +14,7 @@ final class AppModel {
     private(set) var sessions: [UUID: DeviceSession] = [:]
     /// Image builds and firmware switches in progress, by device.
     private(set) var deviceJobs: [UUID: Job] = [:]
+    private(set) var storageInspectionStates: [UUID: StorageInspectionState] = [:]
     var selection: UUID?
     var alert: AlertItem?
     var showNewDevice = false
@@ -38,15 +39,21 @@ final class AppModel {
         var message: String
     }
 
-    init() {
-        let lib = (try? MirageLibrary.shared()) ?? (try! MirageLibrary(root: MirageLibrary.defaultRoot))
+    enum StorageInspectionState: Sendable {
+        case loading
+        case loaded(DeviceStorage.StorageInspectionSnapshot)
+        case unavailable(String)
+    }
+
+    init(library injectedLibrary: MirageLibrary? = nil, attachRunning shouldAttachRunning: Bool = true) {
+        let lib = injectedLibrary ?? (try? MirageLibrary.shared()) ?? (try! MirageLibrary(root: MirageLibrary.defaultRoot))
         library = lib
         archive = ArchiveModel(library: lib)
         reload()
         archive.model = self
         workspace.app = self
         workspace.load(libraryRoot: lib.root)
-        Task { await attachRunning() }
+        if shouldAttachRunning { Task { await attachRunning() } }
     }
 
     func reload() {
@@ -69,6 +76,7 @@ final class AppModel {
             library = try MirageLibrary(root: url)
             archive.library = library
             sessions = [:]
+            storageInspectionStates = [:]
             workspace.load(libraryRoot: url)
             reload()
             Task { await attachRunning() }
@@ -107,6 +115,31 @@ final class AppModel {
         let s = DeviceSession(deviceID: id, library: library)
         sessions[id] = s
         return s
+    }
+
+    func storageInspectionState(for deviceID: UUID) -> StorageInspectionState? {
+        storageInspectionStates[deviceID]
+    }
+
+    func loadStorageInspection(for deviceID: UUID) async {
+        storageInspectionStates[deviceID] = .loading
+        do {
+            let snapshot = try await DeviceStorage(library: library).inspectOffline(deviceID: deviceID)
+            storageInspectionStates[deviceID] = .loaded(snapshot)
+        } catch {
+            storageInspectionStates[deviceID] = .unavailable(error.localizedDescription)
+        }
+    }
+
+    func revealStorageImage(_ deviceID: UUID, role: DeviceStorage.ImageFile.Role,
+                            reveal: (URL) -> Void) {
+        do {
+            let url = try DeviceStorage(library: library).offlineImageURLForReveal(deviceID: deviceID,
+                                                                                  role: role)
+            reveal(url)
+        } catch {
+            report(error, "Storage image is unavailable")
+        }
     }
 
     func state(of id: UUID) -> DeviceSession.State {
@@ -167,6 +200,13 @@ final class AppModel {
 
     func boot(_ id: UUID) {
         guard deviceJobs[id] == nil else { return }
+        if let device = device(id),
+           let profile = profile(device.profileID),
+           let firmware = firmware(device.firmwareID),
+           firmware.product == "miwear.watch.q64gl" || profile.qemuBoard == "q64gl" {
+            report("Evidence required", "Q64GL cannot boot until its hardware and storage evidence has been verified.")
+            return
+        }
         if workspace.autoAdd { workspace.add(id) }
         let s = session(id)
         Task {
@@ -182,12 +222,30 @@ final class AppModel {
     func shutdown(_ id: UUID) {
         guard let s = sessions[id] else { return }
         Task {
-            await s.shutdown()
-            for _ in 0..<50 where s.state != .stopped {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            do {
+                try await s.shutdown()
+                guard s.state == .stopped else {
+                    throw MirageError.process("The device has not confirmed shutdown")
+                }
+                applyPendingFactory(id)
+            } catch {
+                report(error, "Couldn’t shut down the device")
             }
-            // binding / identity edits made while it ran
-            applyPendingFactory(id)
+        }
+    }
+
+    func forceQuit(_ id: UUID) {
+        guard let s = sessions[id] else { return }
+        Task {
+            do {
+                try await s.forceQuit()
+                guard s.state == .stopped else {
+                    throw MirageError.process("The device has not confirmed force quit")
+                }
+                applyPendingFactory(id)
+            } catch {
+                report(error, "Couldn’t force quit the device")
+            }
         }
     }
 
@@ -198,11 +256,12 @@ final class AppModel {
         }
     }
 
-    func shutdownAll() async {
-        await withTaskGroup(of: Void.self) { group in
+    func shutdownAll() async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for s in sessions.values where s.state.isActive {
-                group.addTask { await s.shutdown() }
+                group.addTask { try await s.shutdown() }
             }
+            try await group.waitForAll()
         }
     }
 
@@ -216,14 +275,16 @@ final class AppModel {
             if let identity { d.identity = identity }
             try d.identity.validate()
             try d.binding.validate()
-            try library.saveDevice(d)
+            try saveDevice(d)
             reload()
             selection = d.id
             runJob(d.id, "Building storage") { storage, progress in
                 var dev = d
                 try await storage.provision(&dev, progress: progress)
             } onFailure: { [weak self] in
-                try? self?.library.deleteDevice(d.id)
+                guard let self else { return }
+                do { try self.deleteDeviceRecord(d.id) }
+                catch { self.report(error, "Couldn’t clean up the failed device creation") }
             }
         } catch {
             report(error, "Couldn’t create the device")
@@ -266,7 +327,7 @@ final class AppModel {
             return
         }
         do {
-            try library.deleteDevice(id)
+            try deleteDeviceRecord(id)
             sessions[id] = nil
             reload()
         } catch {
@@ -278,7 +339,7 @@ final class AppModel {
     func update(_ device: VirtualDevice, rewriteFactory: Bool = false) {
         do {
             var d = device
-            try library.saveDevice(d)
+            try saveDevice(d)
             if rewriteFactory {
                 if state(of: d.id).isActive {
                     report("Saved for the next boot", "The factory data is written once the device is shut down.")
@@ -290,6 +351,19 @@ final class AppModel {
         } catch {
             report(error, "Couldn’t save the device")
         }
+    }
+
+    private func saveDevice(_ device: VirtualDevice) throws {
+        let lock = try DeviceLaunchLock.acquire(for: library.paths(for: device))
+        defer { lock.release() }
+        try library.saveDevice(device, whileHolding: lock)
+    }
+
+    private func deleteDeviceRecord(_ id: UUID) throws {
+        guard let device = library.device(id) else { throw MirageError.notFound("Device not found") }
+        let lock = try DeviceLaunchLock.acquire(for: library.paths(for: device))
+        defer { lock.release() }
+        try library.deleteDevice(id, whileHolding: lock)
     }
 
     /// Applies pending factory data to devices that are shut down.

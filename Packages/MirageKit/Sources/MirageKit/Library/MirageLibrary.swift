@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The on-disk library: firmware packages, devices and custom profiles.
 ///
@@ -65,6 +70,58 @@ public final class MirageLibrary: @unchecked Sendable {
     public var downloadsDirectory: URL { root.appendingPathComponent("Downloads", isDirectory: true) }
     public var archiveCacheURL: URL { root.appendingPathComponent("archive-cache.json") }
 
+    /// Rejects standalone image operations that name any path inside this
+    /// library's managed Devices tree, including symlink-resolved aliases.
+    public func isManagedDevicePath(_ url: URL) throws -> Bool {
+        let devices = try canonicalFilePath(for: devicesDirectory)
+        let lexical = url.standardizedFileURL.path
+        let resolved = try canonicalFilePath(for: url)
+        return Self.isWithin(lexical, root: devices) || Self.isWithin(resolved, root: devices)
+    }
+
+    /// Prevents user-selected host exports from writing into managed device
+    /// storage while allowing destinations elsewhere on the host.
+    public func validateHostOutputDestination(_ url: URL) throws {
+        guard try !isManagedDevicePath(url) else {
+            throw MirageError.invalid("Cannot export files into Mirage's managed Devices directory")
+        }
+    }
+
+    func canonicalFilePath(for url: URL) throws -> String {
+        guard url.isFileURL, url.path.hasPrefix("/") else {
+            throw MirageError.invalid("Image paths must be absolute file URLs")
+        }
+        let standardized = url.standardizedFileURL
+        #if canImport(Darwin) || canImport(Glibc)
+        var candidate = standardized.path
+        var suffix: [String] = []
+        while true {
+            if let resolved = candidate.withCString({ realpath($0, nil) }) {
+                let canonical = String(cString: resolved)
+                free(resolved)
+                return suffix.reduce(canonical) { parent, component in
+                    parent == "/" ? "/" + component : parent + "/" + component
+                }
+            }
+            guard errno == ENOENT else {
+                throw MirageError.io("Cannot canonicalize image path: \(String(cString: strerror(errno)))")
+            }
+            let component = URL(fileURLWithPath: candidate).lastPathComponent
+            guard !component.isEmpty, component != "/", candidate != "/" else {
+                throw MirageError.io("Cannot canonicalize image path")
+            }
+            suffix.insert(component, at: 0)
+            candidate = (candidate as NSString).deletingLastPathComponent
+        }
+        #else
+        return standardized.resolvingSymlinksInPath().path
+        #endif
+    }
+
+    private static func isWithin(_ path: String, root: String) -> Bool {
+        path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+
     static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -101,6 +158,13 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     public func saveProfile(_ profile: DeviceProfile) throws {
+        let launchLock = try ProfileLaunchLock.acquire(library: self, profileID: profile.id)
+        defer { launchLock.release() }
+        try saveProfile(profile, whileHolding: launchLock)
+    }
+
+    public func saveProfile(_ profile: DeviceProfile, whileHolding launchLock: ProfileLaunchLock) throws {
+        try launchLock.assertHeld(library: self, profileID: profile.id)
         guard !profile.id.isEmpty, profile.id.allSatisfy({ $0.isLetter || $0.isNumber || "-_.".contains($0) }) else {
             throw MirageError.invalid("Profile IDs may only contain letters, digits, '-', '_' and '.'")
         }
@@ -111,6 +175,13 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     public func deleteProfile(_ id: String) throws {
+        let launchLock = try ProfileLaunchLock.acquire(library: self, profileID: id)
+        defer { launchLock.release() }
+        try deleteProfile(id, whileHolding: launchLock)
+    }
+
+    public func deleteProfile(_ id: String, whileHolding launchLock: ProfileLaunchLock) throws {
+        try launchLock.assertHeld(library: self, profileID: id)
         let url = profilesDirectory.appendingPathComponent("\(id).json")
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
@@ -176,7 +247,8 @@ public final class MirageLibrary: @unchecked Sendable {
         return byPrefix.count == 1 ? byPrefix[0] : nil
     }
 
-    public func saveDevice(_ device: VirtualDevice) throws {
+    public func saveDevice(_ device: VirtualDevice, whileHolding launchLock: DeviceLaunchLock) throws {
+        try launchLock.assertHeld(library: self, deviceID: device.id)
         lock.lock()
         defer { lock.unlock() }
         let dir = deviceDirectory(device.id)
@@ -184,7 +256,11 @@ public final class MirageLibrary: @unchecked Sendable {
         try Self.encoder.encode(device).write(to: dir.appendingPathComponent("device.json"), options: .atomic)
     }
 
-    public func deleteDevice(_ id: UUID) throws {
+    public func deleteDevice(_ id: UUID, whileHolding launchLock: DeviceLaunchLock) throws {
+        try launchLock.assertHeld(library: self, deviceID: id)
+        guard let device = device(id) else { throw MirageError.notFound("Device not found") }
+        try RuntimeOwnerGate.requireInactive(library: self, device: device,
+                                             whileHolding: launchLock)
         try FileManager.default.removeItem(at: deviceDirectory(id))
     }
 
@@ -207,6 +283,11 @@ public struct DevicePaths: Sendable {
     public var astrobox: URL { root.appendingPathComponent("AstroBox", isDirectory: true) }
     public var pidFile: URL { root.appendingPathComponent("qemu.pid") }
     public var runtimeFile: URL { root.appendingPathComponent("runtime.json") }
+    /// Stable sibling lock file; unlike sockets, it never lives under TMPDIR.
+    public var launchLock: URL {
+        root.deletingLastPathComponent()
+            .appendingPathComponent(".\(root.lastPathComponent).launch.lock")
+    }
 
     /// Sockets live in a short per-device directory: unix socket paths are
     /// limited to 104 bytes and the library may be deep.
@@ -224,4 +305,41 @@ public struct DevicePaths: Sendable {
     public var consoleLog: URL { logs.appendingPathComponent("console.log") }
     public var qemuLog: URL { logs.appendingPathComponent("qemu.log") }
     public var stdoutLog: URL { logs.appendingPathComponent("stdout.log") }
+}
+
+struct DeviceProfileLockContext {
+    let device: VirtualDevice
+    let profile: DeviceProfile
+    let deviceLock: DeviceLaunchLock
+    let profileLock: ProfileLaunchLock
+
+    func release() {
+        profileLock.release()
+        deviceLock.release()
+    }
+}
+
+extension MirageLibrary {
+    func lockDeviceAndProfile(_ deviceID: UUID) throws -> DeviceProfileLockContext {
+        let paths = DevicePaths(root: deviceDirectory(deviceID),
+                               shortID: String(deviceID.uuidString.prefix(8)).lowercased())
+        let deviceLock = try DeviceLaunchLock.acquire(for: paths)
+        do {
+            guard let device = device(deviceID) else { throw MirageError.notFound("Device not found") }
+            let profileLock = try ProfileLaunchLock.acquire(library: self, profileID: device.profileID)
+            do {
+                guard let profile = profile(device.profileID) else {
+                    throw MirageError.notFound("Device profile \(device.profileID) does not exist")
+                }
+                return DeviceProfileLockContext(device: device, profile: profile,
+                                                deviceLock: deviceLock, profileLock: profileLock)
+            } catch {
+                profileLock.release()
+                throw error
+            }
+        } catch {
+            deviceLock.release()
+            throw error
+        }
+    }
 }

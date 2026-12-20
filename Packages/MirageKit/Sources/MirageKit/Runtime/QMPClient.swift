@@ -5,6 +5,7 @@ public final class QMPClient: @unchecked Sendable {
     private let socket: StreamSocket
     private let lock = NSLock()
     private var pending: [Int: CheckedContinuation<Any, Error>] = [:]
+    private var pendingTimeouts: [Int: Task<Void, Never>] = [:]
     private var nextID = 1
     private var closed = false
     private var eventHandler: (@Sendable (String, [String: Any]) -> Void)?
@@ -82,13 +83,25 @@ public final class QMPClient: @unchecked Sendable {
             return
         }
         guard let id = obj["id"] as? Int else { return }
-        lock.lock()
-        let cont = pending.removeValue(forKey: id)
-        lock.unlock()
         if let err = obj["error"] as? [String: Any] {
-            cont?.resume(throwing: MirageError.protocolError(err["desc"] as? String ?? "QMP error"))
+            finishRequest(id, result: .failure(
+                MirageError.protocolError(err["desc"] as? String ?? "QMP error")
+            ))
         } else {
-            cont?.resume(returning: obj["return"] ?? [:])
+            finishRequest(id, result: .success(obj["return"] ?? [:]))
+        }
+    }
+
+    private func finishRequest(_ id: Int, result: Result<Any, Error>) {
+        lock.lock()
+        let continuation = pending.removeValue(forKey: id)
+        let timeout = pendingTimeouts.removeValue(forKey: id)
+        lock.unlock()
+        timeout?.cancel()
+        guard let continuation else { return }
+        switch result {
+        case .success(let value): continuation.resume(returning: value)
+        case .failure(let error): continuation.resume(throwing: error)
         }
     }
 
@@ -96,16 +109,23 @@ public final class QMPClient: @unchecked Sendable {
         lock.lock()
         closed = true
         let waiting = pending
+        let timeouts = Array(pendingTimeouts.values)
         pending.removeAll()
+        pendingTimeouts.removeAll()
         let h = closeHandler
         lock.unlock()
+        timeouts.forEach { $0.cancel() }
         for c in waiting.values { c.resume(throwing: MirageError.io("QMP connection closed")) }
         h?()
     }
 
     @discardableResult
-    public func execute(_ command: String, _ arguments: [String: Any]? = nil) async throws -> Any {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any, Error>) in
+    public func execute(_ command: String, _ arguments: [String: Any]? = nil,
+                        timeout: TimeInterval? = nil) async throws -> Any {
+        if let timeout, (!timeout.isFinite || timeout < 0) {
+            throw MirageError.invalid("QMP timeout must be a finite non-negative interval")
+        }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any, Error>) in
             lock.lock()
             if closed {
                 lock.unlock()
@@ -116,6 +136,23 @@ public final class QMPClient: @unchecked Sendable {
             nextID += 1
             pending[id] = cont
             lock.unlock()
+            if let timeout {
+                let scaled = timeout * 1_000_000_000
+                let nanoseconds = scaled >= Double(UInt64.max) ? UInt64.max : UInt64(scaled)
+                let timer = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    guard !Task.isCancelled else { return }
+                    self?.finishRequest(
+                        id,
+                        result: .failure(MirageError.io("QMP command \(command) timed out after \(timeout) seconds"))
+                    )
+                }
+                lock.lock()
+                let stillPending = pending[id] != nil
+                if stillPending { pendingTimeouts[id] = timer }
+                lock.unlock()
+                if !stillPending { timer.cancel() }
+            }
             var msg: [String: Any] = ["execute": command, "id": id]
             if let arguments { msg["arguments"] = arguments }
             do {
@@ -123,13 +160,18 @@ public final class QMPClient: @unchecked Sendable {
                 data.append(0x0A)
                 try socket.write(data)
             } catch {
-                lock.lock()
-                let c = pending.removeValue(forKey: id)
-                lock.unlock()
-                c?.resume(throwing: error)
+                finishRequest(id, result: .failure(error))
             }
         }
     }
+
+    #if DEBUG
+    var pendingRequestCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.count
+    }
+    #endif
 
     public func close() {
         socket.close()

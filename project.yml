@@ -44,7 +44,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: App/Resources/Mirage-Bridging-Header.h
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) MIRAGE_ASTROBOX
         HEADER_SEARCH_PATHS: $(SRCROOT)/AstroBoxBridge/include
-        LIBRARY_SEARCH_PATHS: $(SRCROOT)/AstroBoxBridge/target/release
+        LIBRARY_SEARCH_PATHS: $(DERIVED_FILE_DIR)/companion-core-target/release
         OTHER_LDFLAGS:
           - $(inherited)
           - -lmirage_astrobox
@@ -74,3 +74,21 @@ targets:
         script: |
           "$SRCROOT/Scripts/bundle-qemu.sh" "$TARGET_BUILD_DIR/$WRAPPER_NAME"
         basedOnDependencyAnalysis: false
+  MirageAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AppTests
+    dependencies:
+      - target: Mirage
+      - package: MirageKit
+        product: MirageKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: moe.astralsight.mirage.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_TESTABILITY: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Mirage.app/Contents/MacOS/Mirage"
+        BUNDLE_LOADER: "$(TEST_HOST)"

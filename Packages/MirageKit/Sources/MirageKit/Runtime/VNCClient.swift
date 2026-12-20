@@ -88,7 +88,7 @@ public final class VNCClient: @unchecked Sendable {
         pf.append(be16(255)); pf.append(be16(255)); pf.append(be16(255))
         pf.append(contentsOf: [16, 8, 0, 0, 0, 0])
         try socket.write(pf)
-        let encodings: [Int32] = [0, -223]  // Raw, DesktopSize
+        let encodings: [Int32] = [0, -223, -257]  // Raw, DesktopSize, PointerTypeChange
         var enc = Data([2, 0])
         enc.append(be16(UInt16(encodings.count)))
         for e in encodings { enc.append(be32(UInt32(bitPattern: e))) }
@@ -169,6 +169,10 @@ public final class VNCClient: @unchecked Sendable {
             case -223:
                 resize(w, h)
                 resized = true
+            case -257:
+                // Pointer type change (absolute vs relative); the client
+                // only sends absolute coordinates, so no update is needed.
+                break
             default:
                 throw MirageError.protocolError("Unexpected VNC encoding \(encoding)")
             }

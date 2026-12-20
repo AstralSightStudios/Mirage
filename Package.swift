@@ -57,7 +57,7 @@ let package = Package(
                 "External", "AstroBoxBridge", "Packages", "Scripts", "Mirage.xcodeproj",
                 "App/Views", "App/Resources", "App/MirageApp.swift", "CrossApp/CMirageAstroBox",
                 "CrossApp/Windows/Mirage.rc", "CrossApp/Windows/Mirage.res",
-                "README.md", "project.yml", "LICENSE",
+                "README.md", "project.yml", "LICENSE", "mirageenv",
             ],
             sources: ["CrossApp/Sources", "App/Model"],
             resources: [

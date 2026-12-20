@@ -23,8 +23,8 @@ public final class RomFSVolume: GuestFileSystem, @unchecked Sendable {
     public var isReadOnly: Bool { true }
 
     /// The image at `offset` in `url` (a partition).
-    public convenience init(url: URL, offset: UInt64 = 0, size: UInt64? = nil) throws {
-        try self.init(source: .region(ImageRegion(url: url, offset: offset, size: size, writable: false)))
+    convenience init(handle: FileHandle, offset: UInt64 = 0, size: UInt64? = nil) throws {
+        try self.init(source: .region(ImageRegion(handle: handle, offset: offset, size: size, writable: false)))
     }
 
     /// An image held in memory (a .bin file read from another volume).

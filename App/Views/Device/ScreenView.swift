@@ -42,6 +42,7 @@ final class ScreenNSView: NSView {
     private var lastTouchPt: (x: Int, y: Int)?
     private var lastTouchDown: Bool?
     private var lastTouchTime: TimeInterval = 0
+    private var waking = false
     var onActivate: (() -> Void)?
 
     override init(frame: NSRect) {
@@ -145,8 +146,32 @@ final class ScreenNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         onActivate?()
+        if let frame = session?.latestFrame, isDark(frame), !waking {
+            // The panel powers itself down after a short idle. A click on the
+            // dark screen is a wake gesture (crown) rather than a touch.
+            waking = true
+            if let session {
+                Task { @MainActor in
+                    await session.press("home")
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    self.waking = false
+                }
+            }
+            fingerDown = false
+            return
+        }
         fingerDown = true
         touch(panelPoint(event), down: true, force: true)
+    }
+
+    private func isDark(_ frame: VNCClient.Frame) -> Bool {
+        let bytes = frame.pixels
+        var i = 0
+        while i + 3 < bytes.count {
+            if bytes[i] > 8 || bytes[i + 1] > 8 || bytes[i + 2] > 8 { return false }
+            i += 16
+        }
+        return true
     }
 
     override func mouseDragged(with event: NSEvent) {

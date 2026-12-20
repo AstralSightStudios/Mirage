@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Bond state for bands whose factory record has no field for the persist.*
 /// keys (Band 9 / Band 10). The firmware keeps them in /data/persist.db (an
@@ -67,6 +72,37 @@ enum BindSeed {
             image.replaceSubrange(spec.pageSize - 16..<spec.pageSize, with: tag)
             try handle.seek(toOffset: UInt64((dataFirst + index) * pageBytes))
             try handle.write(contentsOf: image)
+        }
+    }
+
+    /// Descriptor-bound variant for a managed NAND stage.
+    static func apply(to descriptor: Int32, spec: NANDSpec,
+                      binding: BindInfo, btDatabase btFile: String) throws {
+        guard binding.bound else { return }
+        let dataFirst = spec.dataFirstPage
+        let persist = try persistDatabase(for: binding)
+        let record = try recordDatabase(for: binding)
+        let btData = try template(btFile)
+        let objects: [Object] = [
+            .directory(oid: 258, parent: 1, name: "misc"),
+            .directory(oid: 259, parent: 258, name: "bt"),
+            .file(oid: 257, parent: 1, name: "persist.db", data: persist),
+            .file(oid: 260, parent: 259, name: "miwear_record.db", data: record),
+            .file(oid: 261, parent: 259, name: btFile, data: btData),
+        ]
+        let pages = yaffsPages(objects)
+        let pageBytes = spec.pageSize + spec.oobSize
+        let capacity = spec.blocks * spec.pagesPerBlock - dataFirst
+        guard pages.count <= capacity else {
+            throw MirageError.invalid("bond databases do not fit the data partition")
+        }
+        for (index, page) in pages.enumerated() {
+            var image = Data(repeating: 0xFF, count: pageBytes)
+            image.replaceSubrange(0..<page.payload.count, with: page.payload)
+            let tag = le32([page.seq, page.obj, page.chunk, page.bytes])
+            image.replaceSubrange(spec.pageSize - 16..<spec.pageSize, with: tag)
+            try ImageBuilder.writeAll(to: descriptor, data: image,
+                                      offset: off_t((dataFirst + index) * pageBytes))
         }
     }
 

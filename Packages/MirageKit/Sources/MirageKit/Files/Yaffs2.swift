@@ -54,7 +54,6 @@ public final class YaffsVolume: GuestFileSystem, @unchecked Sendable {
     private static let root: UInt32 = 1, unlinked: UInt32 = 3, deleted: UInt32 = 4
     private static let headerFlag: UInt32 = 0x8000_0000, shrinkFlag: UInt32 = 0x4000_0000
 
-    private let url: URL
     private let layout: Layout
     private let handle: FileHandle
     private var objects: [UInt32: Object] = [:]
@@ -68,11 +67,10 @@ public final class YaffsVolume: GuestFileSystem, @unchecked Sendable {
 
     public let isReadOnly: Bool
 
-    public init(url: URL, layout: Layout, writable: Bool) throws {
-        self.url = url
+    init(handle: FileHandle, layout: Layout, writable: Bool) throws {
         self.layout = layout
         isReadOnly = !writable
-        handle = writable ? try FileHandle(forUpdating: url) : try FileHandle(forReadingFrom: url)
+        self.handle = handle
         blockSeq = Array(repeating: 0, count: layout.blocks)
         try scan()
     }

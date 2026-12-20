@@ -138,17 +138,18 @@ struct InfoTab: View {
 struct StorageTab: View {
     var model: AppModel
     let device: VirtualDevice
-    @State var factory: [FactoryIdentity.Property] = []
-    @State var factoryError: String?
-    @State var partitions: [ImageBuilder.GPTPartition] = []
     @State var confirmErase = false
     @Environment(\.revealFile) var revealFile
 
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
-        let profile = model.profile(device.profileID)
-        let images = profile.map { DeviceStorage(library: model.library).images(of: device, profile: $0) } ?? []
+        let inspection = model.storageInspectionState(for: device.id)
+        let snapshot: DeviceStorage.StorageInspectionSnapshot? = {
+            if case .loaded(let snapshot) = inspection { return snapshot }
+            return nil
+        }()
+        let images = snapshot?.images ?? []
         let active = model.state(of: device.id).isActive
         VStack(alignment: .leading, spacing: 0) {
             if let job = model.deviceJobs[device.id] {
@@ -164,6 +165,11 @@ struct StorageTab: View {
                          : "/data and the romfs partitions, from the storage images")
             }
             .padding(.top, 8)
+            if case .loading = inspection {
+                InspectorSection { ProgressView("Inspecting storage…") }
+            } else if case .unavailable(let message) = inspection {
+                InspectorSection("Storage unavailable") { Footnote(message) }
+            }
             InspectorSection("Images") {
                 ForEach(images) { img in
                     VStack(alignment: .leading, spacing: 2) {
@@ -172,7 +178,9 @@ struct StorageTab: View {
                             Spacer()
                             if img.exists {
                                 Text(Format.bytes(img.size)).foregroundColor(.gray)
-                                Button("Show") { revealFile?(img.url) }
+                                Button("Show") {
+                                    model.revealStorageImage(device.id, role: img.role) { revealFile?($0) }
+                                }
                             } else {
                                 Text("Missing").foregroundColor(.orange)
                             }
@@ -181,13 +189,13 @@ struct StorageTab: View {
                     }
                 }
             }
-            if let fwID = device.storage.contentFirmwareID {
+            if let fwID = snapshot?.device.storage.contentFirmwareID {
                 InspectorSection {
                     InfoRow(label: "Content From", value: fwID)
-                    InfoRow(label: "Built", value: device.storage.builtAt.map(Format.relative) ?? "—")
+                    InfoRow(label: "Built", value: snapshot?.device.storage.builtAt.map(Format.relative) ?? "—")
                 }
             }
-            if !partitions.isEmpty {
+            if let partitions = snapshot?.partitions, !partitions.isEmpty {
                 InspectorSection("eMMC Partitions") {
                     ForEach(partitions, id: \.name) { p in
                         InfoRow(label: p.name, value: Format.bytes(Int64(p.size)))
@@ -195,8 +203,8 @@ struct StorageTab: View {
                 }
             }
             InspectorSection("Factory Data (/misc/factory.prop)") {
-                if let factoryError { Footnote(factoryError) }
-                ForEach(factory) { p in
+                if let factoryError = snapshot?.factoryError { Footnote(factoryError) }
+                ForEach(snapshot?.factoryProperties ?? []) { p in
                     VStack(alignment: .leading, spacing: 1) {
                         Footnote(p.key)
                         Text(p.value).textSelectionEnabled()
@@ -210,22 +218,13 @@ struct StorageTab: View {
             }
             .padding(.top, 14)
         }
-        .task(id: "\(device.id)\(device.storage.builtAt?.timeIntervalSince1970 ?? 0)\(active)") { load() }
+        .task(id: "\(device.id)\(device.storage.builtAt?.timeIntervalSince1970 ?? 0)\(active)") {
+            await model.loadStorageInspection(for: device.id)
+        }
         .alert("Erase “\(device.name)”? All data on the device is lost.", isPresented: $confirmErase) {
             Button("Erase") { model.eraseDevice(device.id) }
             Button("Cancel") {}
         }
     }
 
-    private func load() {
-        let storage = DeviceStorage(library: model.library)
-        do {
-            factory = try storage.readFactory(of: device)
-            factoryError = nil
-        } catch {
-            factory = []
-            factoryError = error.localizedDescription
-        }
-        partitions = (try? ImageBuilder.readGPT(model.library.paths(for: device).emmc)) ?? []
-    }
 }

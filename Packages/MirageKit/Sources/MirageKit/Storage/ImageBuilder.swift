@@ -3,6 +3,11 @@ import CLittleFS
 import CryptoKit
 #endif
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Builds the backing images a device boots from. These are the Swift
 /// versions of qemu-miwear's emu/mknor.py, emu/mksensornor.py,
@@ -12,10 +17,111 @@ public enum ImageBuilder {
 
     static let chunk = 4 << 20
 
+    public static func buildStandaloneNOR(at url: URL, size: Int, part: FactoryPartition,
+                                          properties: [FactoryIdentity.Property],
+                                          library: MirageLibrary) throws {
+        #if canImport(Darwin)
+        guard size > 0 else { throw MirageError.invalid("NOR image size must be positive") }
+        let factory = try factoryPartition(part, properties: properties)
+        let (end, overflow) = part.offset.addingReportingOverflow(factory.count)
+        guard part.offset >= 0, !overflow, end <= size else {
+            throw MirageError.invalid("Factory partition does not fit the standalone NOR image")
+        }
+        try StandaloneImageAccess.withExclusiveOutput(at: url, library: library) { descriptor in
+            let block = Data(repeating: 0xFF, count: chunk)
+            var offset = 0
+            while offset < size {
+                let count = min(block.count, size - offset)
+                try StandaloneImageAccess.writeAll(descriptor, data: block.prefix(count), offset: off_t(offset))
+                offset += count
+            }
+            try StandaloneImageAccess.writeAll(descriptor, data: factory, offset: off_t(part.offset))
+        }
+        #else
+        throw MirageError.invalid("Standalone image access is unavailable on this platform")
+        #endif
+    }
+
+    public static func buildStandaloneNAND(at url: URL, spec: NANDSpec, resource: URL?,
+                                           systemDir: URL? = nil, library: MirageLibrary,
+                                           progress: Progress? = nil) throws {
+        #if canImport(Darwin)
+        let staging = try StandaloneImageAccess.makeStagingDirectory()
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let stagedResource = try resource.map {
+            try StandaloneImageAccess.stageExternalFile($0, in: staging, name: "resource.bin", library: library)
+        }
+        let stagedSystem = try systemDir.map {
+            try StandaloneImageAccess.stageExternalTree($0, in: staging, name: "system-input", library: library)
+        }
+        let generated = staging.appendingPathComponent("nand.img")
+        try buildNAND(at: generated, spec: spec, resource: stagedResource,
+                      systemDir: stagedSystem, progress: progress)
+        try StandaloneImageAccess.publish(generated, at: url, library: library)
+        #else
+        throw MirageError.invalid("Standalone image access is unavailable on this platform")
+        #endif
+    }
+
+    public static func buildStandaloneEMMC(at url: URL, spec: EMMCSpec,
+                                           firmwareDirectory: URL, library: MirageLibrary,
+                                           progress: Progress? = nil) throws {
+        #if canImport(Darwin)
+        let staging = try StandaloneImageAccess.makeStagingDirectory()
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let stagedFirmware = staging.appendingPathComponent("firmware", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedFirmware, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        for name in spec.romfs {
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+                throw MirageError.invalid("Invalid eMMC firmware partition name")
+            }
+            let source = firmwareDirectory.appendingPathComponent("vela_\(name).bin")
+            try StandaloneImageAccess.copyExternalFile(source, to: stagedFirmware.appendingPathComponent(source.lastPathComponent),
+                                                       library: library)
+        }
+        let generated = staging.appendingPathComponent("emmc.img")
+        try buildEMMC(at: generated, spec: spec, firmwareDirectory: stagedFirmware, progress: progress)
+        try StandaloneImageAccess.publish(generated, at: url, library: library)
+        #else
+        throw MirageError.invalid("Standalone image access is unavailable on this platform")
+        #endif
+    }
+
+    public static func readStandaloneGPT(at url: URL, library: MirageLibrary) throws -> [GPTPartition] {
+        try readStandaloneGPT(at: url, library: library, beforeRead: {})
+    }
+
+    static func readStandaloneGPT(at url: URL, library: MirageLibrary,
+                                  beforeRead: () throws -> Void) throws -> [GPTPartition] {
+        #if canImport(Darwin)
+        let input = try StandaloneImageAccess.openExternalFile(url, library: library)
+        defer { input.close() }
+        var opened = stat()
+        guard fstat(input.descriptor, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_size >= 0 else {
+            throw MirageError.invalid("Standalone GPT input must be a regular file")
+        }
+        try beforeRead()
+        var named = stat()
+        let samePath = input.name.withCString {
+            fstatat(input.parentDescriptor, $0, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                named.st_dev == opened.st_dev && named.st_ino == opened.st_ino
+        }
+        guard samePath else {
+            throw MirageError.io("Standalone GPT input pathname changed during inspection")
+        }
+        return try readGPT(from: input.descriptor, imageSize: Int64(opened.st_size),
+                           name: URL(fileURLWithPath: input.path).lastPathComponent)
+        #else
+        throw MirageError.invalid("Standalone GPT access is unavailable on this platform")
+        #endif
+    }
+
     // MARK: - NOR
 
     /// An erased (0xFF) NOR image of `size` bytes.
-    public static func createErasedNOR(at url: URL, size: Int) throws {
+    static func createErasedNOR(at url: URL, size: Int) throws {
         let tmp = url.appendingPathExtension("tmp")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
         let fh = try FileHandle(forWritingTo: tmp)
@@ -29,6 +135,40 @@ public enum ImageBuilder {
         }
         try fh.close()
         try replace(url, with: tmp)
+    }
+
+    /// Descriptor-only variant used for the private stage of a managed image
+    /// transaction. It never reopens the image path.
+    static func createErasedNOR(to descriptor: Int32, size: Int) throws {
+        guard size > 0 else { throw MirageError.invalid("NOR image size must be positive") }
+        guard ftruncate(descriptor, off_t(size)) == 0 else {
+            throw MirageError.io("Cannot size staged NOR image: \(String(cString: strerror(errno)))")
+        }
+        let block = Data(repeating: 0xFF, count: min(chunk, size))
+        var offset: off_t = 0
+        while offset < off_t(size) {
+            let count = Int(min(off_t(block.count), off_t(size) - offset))
+            try writeAll(to: descriptor, data: block.prefix(count), offset: offset)
+            offset += off_t(count)
+        }
+    }
+
+    static func writeAll(to descriptor: Int32, data: Data, offset: off_t) throws {
+        let complete = data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return data.isEmpty }
+            var written = 0
+            while written < buffer.count {
+                let count = pwrite(descriptor, base.advanced(by: written), buffer.count - written,
+                                   offset + off_t(written))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                written += count
+            }
+            return true
+        }
+        guard complete else {
+            throw MirageError.io("Cannot write managed image descriptor: \(String(cString: strerror(errno)))")
+        }
     }
 
     /// The text of /factory.prop.
@@ -80,7 +220,7 @@ public enum ImageBuilder {
     }
 
     /// Writes the factory partition into an existing NOR image in place.
-    public static func writeFactory(into nor: URL, part: FactoryPartition, properties: [FactoryIdentity.Property]) throws {
+    static func writeFactory(into nor: URL, part: FactoryPartition, properties: [FactoryIdentity.Property]) throws {
         let data = try factoryPartition(part, properties: properties)
         let fh = try FileHandle(forUpdating: nor)
         defer { try? fh.close() }
@@ -92,14 +232,53 @@ public enum ImageBuilder {
         try fh.write(contentsOf: data)
     }
 
+    static func writeFactory(into descriptor: Int32, imageSize: Int64,
+                             part: FactoryPartition, properties: [FactoryIdentity.Property]) throws {
+        let data = try factoryPartition(part, properties: properties)
+        let (end, overflow) = part.offset.addingReportingOverflow(data.count)
+        guard part.offset >= 0, !overflow, Int64(end) <= imageSize else {
+            throw MirageError.io("Managed image descriptor is too small for the factory partition")
+        }
+        try writeAll(to: descriptor, data: data, offset: off_t(part.offset))
+    }
+
     /// Reads /factory.prop back out of a NOR image.
-    public static func readFactory(from nor: URL, part: FactoryPartition) throws -> [FactoryIdentity.Property] {
+    static func readFactory(from nor: URL, part: FactoryPartition) throws -> [FactoryIdentity.Property] {
         let fh = try FileHandle(forReadingFrom: nor)
         defer { try? fh.close() }
         try fh.seek(toOffset: UInt64(part.offset))
         guard let region = try fh.read(upToCount: part.size), region.count == part.size else {
             throw MirageError.io("\(nor.lastPathComponent) is too small for the factory partition")
         }
+        return try readFactoryRegion(region, part: part, name: nor.lastPathComponent)
+    }
+
+    #if canImport(Darwin) || canImport(Glibc)
+    static func readFactory(from descriptor: Int32, part: FactoryPartition) throws -> [FactoryIdentity.Property] {
+        guard part.offset >= 0, part.size > 0 else {
+            throw MirageError.invalid("Factory partition bounds are invalid")
+        }
+        var region = Data(count: part.size)
+        let bytesRead = region.withUnsafeMutableBytes { buffer -> Int in
+            guard let base = buffer.baseAddress else { return -1 }
+            var completed = 0
+            while completed < buffer.count {
+                let count = pread(descriptor, base.advanced(by: completed), buffer.count - completed,
+                                  off_t(part.offset + completed))
+                guard count > 0 else { return -1 }
+                completed += count
+            }
+            return completed
+        }
+        guard bytesRead == part.size else {
+            throw MirageError.io("Factory image is too small for the configured partition")
+        }
+        return try readFactoryRegion(region, part: part, name: "managed image")
+    }
+    #endif
+
+    private static func readFactoryRegion(_ region: Data, part: FactoryPartition,
+                                          name: String) throws -> [FactoryIdentity.Property] {
         if part.isRawInfo {
             return try RawInfo.properties(in: region)
         }
@@ -112,7 +291,7 @@ public enum ImageBuilder {
             mlfs_read(img.baseAddress, &geo, "/factory.prop", &out, out.count)
         }
         guard n >= 0 else {
-            throw MirageError.io(n == -84 ? "No factory filesystem in \(nor.lastPathComponent)"
+            throw MirageError.io(n == -84 ? "No factory filesystem in \(name)"
                                           : "littlefs read failed (\(n))")
         }
         let text = String(decoding: out.prefix(Int(n)), as: UTF8.self)
@@ -133,8 +312,8 @@ public enum ImageBuilder {
 
     /// Page-major SPI NAND image (page data, then OOB, per page; erased =
     /// 0xFF) with the resource romfs at the start of the resource partition.
-    public static func buildNAND(at url: URL, spec: NANDSpec, resource: URL?, systemDir: URL? = nil,
-                                 progress: Progress? = nil) throws {
+    static func buildNAND(at url: URL, spec: NANDSpec, resource: URL?, systemDir: URL? = nil,
+                          progress: Progress? = nil) throws {
         if let systemPages = spec.systemPages {
             guard let systemDir else {
                 throw MirageError.invalid("The /system partition needs the firmware package's files")
@@ -238,7 +417,7 @@ public enum ImageBuilder {
     /// Rewrites the /system partition of an existing NAND image on a firmware
     /// change. The partition is erased first so no page of the old tree is
     /// left behind; /data is not touched.
-    public static func updateSystemNAND(at url: URL, spec: NANDSpec, systemDir: URL, progress: Progress? = nil) throws {
+    static func updateSystemNAND(at url: URL, spec: NANDSpec, systemDir: URL, progress: Progress? = nil) throws {
         guard let systemPages = spec.systemPages else {
             throw MirageError.invalid("This NAND layout has no yaffs /system partition")
         }
@@ -278,7 +457,7 @@ public enum ImageBuilder {
 
     /// Rewrites only the resource partition of an existing NAND image (a
     /// firmware update), leaving /data and the other partitions alone.
-    public static func updateNANDResource(at url: URL, spec: NANDSpec, resource: URL, progress: Progress? = nil) throws {
+    static func updateNANDResource(at url: URL, spec: NANDSpec, resource: URL, progress: Progress? = nil) throws {
         let resSize = (try FileManager.default.attributesOfItem(atPath: resource.path)[.size] as? Int) ?? 0
         guard resSize <= spec.resourcePages * spec.pageSize else {
             throw MirageError.invalid("The resource image does not fit the resource partition")
@@ -311,6 +490,179 @@ public enum ImageBuilder {
         progress?(1, "Resource partition updated")
     }
 
+    /// Builds a complete NAND image through an already-open managed stage.
+    static func buildNAND(to descriptor: Int32, spec: NANDSpec, resource: URL?,
+                          systemDir: URL? = nil, progress: Progress? = nil) throws {
+        guard spec.imageSize > 0,
+              ftruncate(descriptor, off_t(spec.imageSize)) == 0 else {
+            throw MirageError.io("Cannot size staged NAND image: \(String(cString: strerror(errno)))")
+        }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try output.seek(toOffset: 0)
+        if let systemPages = spec.systemPages {
+            guard let systemDir else {
+                throw MirageError.invalid("The /system partition needs the firmware package's files")
+            }
+            try buildSystemNAND(to: descriptor, spec: spec, systemPages: systemPages,
+                                files: try Yaffs2.systemFiles(in: systemDir), progress: progress)
+            return
+        }
+
+        let input = try resource.map { try FileHandle(forReadingFrom: $0) }
+        defer { try? input?.close() }
+        let resourceSize = try resource.map {
+            (try FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int) ?? 0
+        } ?? 0
+        guard resourceSize <= spec.resourcePages * spec.pageSize else {
+            throw MirageError.invalid("The resource image (\(resourceSize) bytes) does not fit the resource partition")
+        }
+        let resourcePages = (resourceSize + spec.pageSize - 1) / spec.pageSize
+        let erasedPage = Data(repeating: 0xFF, count: spec.pageSize + spec.oobSize)
+        let erasedBlock = Data(repeating: 0xFF,
+                               count: (spec.pageSize + spec.oobSize) * spec.pagesPerBlock)
+        let oob = Data(repeating: 0xFF, count: spec.oobSize)
+        var pending = Data()
+        pending.reserveCapacity(chunk + erasedBlock.count)
+        for block in 0..<spec.blocks {
+            if block % 64 == 0 {
+                try Task.checkCancellation()
+                progress?(Double(block) / Double(spec.blocks), "Writing NAND")
+            }
+            let first = block * spec.pagesPerBlock
+            if first + spec.pagesPerBlock <= spec.resourceFirstPage ||
+                first >= spec.resourceFirstPage + resourcePages {
+                pending.append(erasedBlock)
+            } else {
+                for row in first..<(first + spec.pagesPerBlock) {
+                    let page = row - spec.resourceFirstPage
+                    if page >= 0, page < resourcePages, let input {
+                        var bytes = try input.read(upToCount: spec.pageSize) ?? Data()
+                        if bytes.count < spec.pageSize {
+                            bytes.append(Data(repeating: 0xFF, count: spec.pageSize - bytes.count))
+                        }
+                        pending.append(bytes)
+                        pending.append(oob)
+                    } else {
+                        pending.append(erasedPage)
+                    }
+                }
+            }
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        try output.write(contentsOf: pending)
+        progress?(1, "NAND ready")
+    }
+
+    static func buildSystemNAND(to descriptor: Int32, spec: NANDSpec, systemPages: Int,
+                                files: [Yaffs2.File], progress: Progress?) throws {
+        let requiredPages = try Yaffs2.pageCount(files)
+        guard requiredPages <= systemPages else {
+            throw MirageError.invalid("/system needs \(requiredPages) pages, the partition has \(systemPages)")
+        }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try output.seek(toOffset: 0)
+        let oob = Data(repeating: 0xFF, count: spec.oobSize)
+        let erasedPage = Data(repeating: 0xFF, count: spec.pageSize) + oob
+        let totalPages = spec.blocks * spec.pagesPerBlock
+        var pending = Data()
+        pending.reserveCapacity(chunk + erasedPage.count)
+        try Yaffs2.forEachPage(files) { page in
+            pending.append(page)
+            pending.append(oob)
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        for page in requiredPages..<totalPages {
+            if page % 4096 == 0 {
+                try Task.checkCancellation()
+                progress?(Double(page) / Double(totalPages), "Writing NAND")
+            }
+            pending.append(erasedPage)
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        try output.write(contentsOf: pending)
+        progress?(1, "NAND ready")
+    }
+
+    static func updateSystemNAND(at descriptor: Int32, spec: NANDSpec,
+                                 systemDir: URL, progress: Progress? = nil) throws {
+        guard let systemPages = spec.systemPages else {
+            throw MirageError.invalid("This NAND layout has no yaffs /system partition")
+        }
+        let files = try Yaffs2.systemFiles(in: systemDir)
+        let requiredPages = try Yaffs2.pageCount(files)
+        guard requiredPages <= systemPages else {
+            throw MirageError.invalid("/system needs \(requiredPages) pages, the partition has \(systemPages)")
+        }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try output.seek(toOffset: 0)
+        let oob = Data(repeating: 0xFF, count: spec.oobSize)
+        let erasedPage = Data(repeating: 0xFF, count: spec.pageSize) + oob
+        var pending = Data()
+        try Yaffs2.forEachPage(files) { page in
+            pending.append(page)
+            pending.append(oob)
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        for page in requiredPages..<systemPages {
+            if page % 4096 == 0 {
+                try Task.checkCancellation()
+                progress?(Double(page) / Double(systemPages), "Updating /system")
+            }
+            pending.append(erasedPage)
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        try output.write(contentsOf: pending)
+        progress?(1, "/system updated")
+    }
+
+    static func updateNANDResource(at descriptor: Int32, spec: NANDSpec,
+                                   resource: URL, progress: Progress? = nil) throws {
+        let resourceSize = (try FileManager.default.attributesOfItem(atPath: resource.path)[.size] as? Int) ?? 0
+        guard resourceSize <= spec.resourcePages * spec.pageSize else {
+            throw MirageError.invalid("The resource image does not fit the resource partition")
+        }
+        let input = try FileHandle(forReadingFrom: resource)
+        defer { try? input.close() }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let stride = spec.pageSize + spec.oobSize
+        try output.seek(toOffset: UInt64(spec.resourceFirstPage * stride))
+        let oob = Data(repeating: 0xFF, count: spec.oobSize)
+        var pending = Data()
+        for page in 0..<spec.resourcePages {
+            if page % 4096 == 0 {
+                try Task.checkCancellation()
+                progress?(Double(page) / Double(spec.resourcePages), "Updating resource partition")
+            }
+            var bytes = try input.read(upToCount: spec.pageSize) ?? Data()
+            if bytes.count < spec.pageSize {
+                bytes.append(Data(repeating: 0xFF, count: spec.pageSize - bytes.count))
+            }
+            pending.append(bytes)
+            pending.append(oob)
+            if pending.count >= chunk {
+                try output.write(contentsOf: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        try output.write(contentsOf: pending)
+        progress?(1, "Resource partition updated")
+    }
+
     // MARK: - eMMC
 
     public struct GPTPartition: Sendable, Hashable {
@@ -327,7 +679,7 @@ public enum ImageBuilder {
 
     /// Partition plan for an eMMC: every romfs image aligned to 1 MiB, then
     /// the blank partitions the firmware formats on first mount.
-    public static func emmcLayout(spec: EMMCSpec, firmwareDirectory dir: URL) throws -> [GPTPartition] {
+    static func emmcLayout(spec: EMMCSpec, firmwareDirectory dir: URL) throws -> [GPTPartition] {
         var parts: [GPTPartition] = []
         var off = align
         for name in spec.romfs {
@@ -351,7 +703,7 @@ public enum ImageBuilder {
     }
 
     /// GPT eMMC image (sparse), romfs partitions filled from the firmware.
-    public static func buildEMMC(at url: URL, spec: EMMCSpec, firmwareDirectory dir: URL, progress: Progress? = nil) throws {
+    static func buildEMMC(at url: URL, spec: EMMCSpec, firmwareDirectory dir: URL, progress: Progress? = nil) throws {
         let parts = try emmcLayout(spec: spec, firmwareDirectory: dir)
         let size = spec.sizeGiB << 30
         let nsect = size / sector
@@ -388,10 +740,52 @@ public enum ImageBuilder {
         progress?(1, "eMMC ready")
     }
 
+    /// Builds a sparse GPT image through an open managed-image stage.
+    static func buildEMMC(to descriptor: Int32, spec: EMMCSpec,
+                          firmwareDirectory dir: URL, progress: Progress? = nil) throws {
+        let parts = try emmcLayout(spec: spec, firmwareDirectory: dir)
+        let (size, overflow) = spec.sizeGiB.multipliedReportingOverflow(by: 1 << 30)
+        guard !overflow, size > 0 else { throw MirageError.invalid("Invalid eMMC image size") }
+        let nsect = size / sector
+        guard ftruncate(descriptor, off_t(size)) == 0 else {
+            throw MirageError.io("Cannot size staged eMMC image: \(String(cString: strerror(errno)))")
+        }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+
+        var table = Data()
+        for partition in parts {
+            table.append(gptEntry(name: partition.name,
+                                  first: partition.offset / sector,
+                                  last: (partition.offset + partition.size) / sector - 1))
+        }
+        table.append(Data(count: 128 * 128 - table.count))
+        let tableCRC = crc32(table)
+        let disk = uuid5(namespace, "disk")
+        var mbr = Data(count: sector)
+        let lastLBA = UInt32(min(nsect - 1, 0xFFFF_FFFF))
+        mbr.replaceSubrange(446..<462,
+                            with: [0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF] + le32(1) + le32(lastLBA))
+        mbr[510] = 0x55
+        mbr[511] = 0xAA
+        try output.seek(toOffset: 0)
+        try output.write(contentsOf: mbr)
+        try output.write(contentsOf: gptHeader(my: 1, alt: nsect - 1, first: 34,
+                                               last: nsect - 34, entries: 2,
+                                               crc: tableCRC, disk: disk))
+        try output.write(contentsOf: table)
+        try output.seek(toOffset: UInt64((nsect - 33) * sector))
+        try output.write(contentsOf: table)
+        try output.write(contentsOf: gptHeader(my: nsect - 1, alt: 1, first: 34,
+                                               last: nsect - 34, entries: nsect - 33,
+                                               crc: tableCRC, disk: disk))
+        try writePartitions(parts, into: output, progress: progress)
+        progress?(1, "eMMC ready")
+    }
+
     /// Rewrites the romfs partitions of an existing eMMC image from another
     /// firmware when they fit the existing layout (user data survives);
     /// returns false when the layout changed and a rebuild is needed.
-    public static func updateEMMC(at url: URL, spec: EMMCSpec, firmwareDirectory dir: URL, progress: Progress? = nil) throws -> Bool {
+    static func updateEMMC(at url: URL, spec: EMMCSpec, firmwareDirectory dir: URL, progress: Progress? = nil) throws -> Bool {
         let current = try readGPT(url)
         let wanted = try emmcLayout(spec: spec, firmwareDirectory: dir)
         var plan: [GPTPartition] = []
@@ -402,6 +796,33 @@ public enum ImageBuilder {
         let fh = try FileHandle(forUpdating: url)
         defer { try? fh.close() }
         try writePartitions(plan, into: fh, progress: progress, zeroTail: true)
+        progress?(1, "Firmware partitions updated")
+        return true
+    }
+
+    static func canUpdateEMMC(from descriptor: Int32, imageSize: Int64,
+                              spec: EMMCSpec, firmwareDirectory dir: URL) throws -> Bool {
+        let current = try readGPT(from: descriptor, imageSize: imageSize)
+        let wanted = try emmcLayout(spec: spec, firmwareDirectory: dir)
+        return wanted.filter { $0.source != nil }.allSatisfy { partition in
+            current.first(where: { $0.name == partition.name }).map { $0.size >= partition.size } ?? false
+        }
+    }
+
+    static func updateEMMC(at descriptor: Int32, imageSize: Int64,
+                           spec: EMMCSpec, firmwareDirectory dir: URL,
+                           progress: Progress? = nil) throws -> Bool {
+        let current = try readGPT(from: descriptor, imageSize: imageSize)
+        let wanted = try emmcLayout(spec: spec, firmwareDirectory: dir)
+        var plan: [GPTPartition] = []
+        for partition in wanted where partition.source != nil {
+            guard let existing = current.first(where: { $0.name == partition.name }),
+                  existing.size >= partition.size else { return false }
+            plan.append(.init(name: partition.name, offset: existing.offset,
+                              size: existing.size, source: partition.source))
+        }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try writePartitions(plan, into: output, progress: progress, zeroTail: true)
         progress?(1, "Firmware partitions updated")
         return true
     }
@@ -435,29 +856,73 @@ public enum ImageBuilder {
     }
 
     /// The partitions in an eMMC image's primary GPT.
-    public static func readGPT(_ url: URL) throws -> [GPTPartition] {
+    static func readGPT(_ url: URL) throws -> [GPTPartition] {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
-        try fh.seek(toOffset: UInt64(sector))
-        guard let hdr = try fh.read(upToCount: 92), hdr.count == 92, hdr.prefix(8) == Data("EFI PART".utf8) else {
-            throw MirageError.io("\(url.lastPathComponent) has no GPT")
+        return try readGPT(from: fh.fileDescriptor, imageSize: Int64(try fh.seekToEnd()),
+                           name: url.lastPathComponent)
+    }
+
+    #if canImport(Darwin) || canImport(Glibc)
+    static func readGPT(from descriptor: Int32, imageSize: Int64,
+                        name: String = "managed image") throws -> [GPTPartition] {
+        func readExactly(_ count: Int, at offset: UInt64) throws -> Data {
+            guard count >= 0, offset <= UInt64(Int64.max),
+                  UInt64(count) <= UInt64(imageSize) - min(offset, UInt64(imageSize)) else {
+                throw MirageError.io("GPT range is outside \(name)")
+            }
+            var data = Data(count: count)
+            let readCount = data.withUnsafeMutableBytes { buffer -> Int in
+                guard let base = buffer.baseAddress else { return count == 0 ? 0 : -1 }
+                var completed = 0
+                while completed < count {
+                    let n = pread(descriptor, base.advanced(by: completed), count - completed,
+                                  off_t(offset + UInt64(completed)))
+                    guard n > 0 else { return -1 }
+                    completed += n
+                }
+                return completed
+            }
+            guard readCount == count else { throw MirageError.io("Cannot read GPT data from \(name)") }
+            return data
+        }
+
+        guard imageSize >= Int64(2 * sector) else { throw MirageError.io("\(name) has no GPT") }
+        let hdr = try readExactly(92, at: UInt64(sector))
+        guard hdr.prefix(8) == Data("EFI PART".utf8) else {
+            throw MirageError.io("\(name) has no GPT")
         }
         let lba = hdr.u64(72), count = Int(hdr.u32(80)), esize = Int(hdr.u32(84))
-        try fh.seek(toOffset: lba * UInt64(sector))
-        guard let raw = try fh.read(upToCount: count * esize) else { return [] }
+        guard count >= 0, esize >= 128, esize <= 4096,
+              count <= 131_072,
+              count.multipliedReportingOverflow(by: esize).overflow == false else {
+            throw MirageError.io("\(name) has invalid GPT entry bounds")
+        }
+        let byteCount = count * esize
+        guard byteCount <= 16 * 1024 * 1024,
+              lba <= UInt64(Int64.max / Int64(sector)) else {
+            throw MirageError.io("\(name) has invalid GPT table bounds")
+        }
+        let raw = try readExactly(byteCount, at: lba * UInt64(sector))
         var parts: [GPTPartition] = []
         for i in 0..<count {
-            let e = raw.subdata(in: (i * esize)..<min(raw.count, (i + 1) * esize))
+            let e = raw.subdata(in: (i * esize)..<((i + 1) * esize))
             guard e.count >= 128 else { break }
             let first = e.u64(32), last = e.u64(40)
             guard first != 0 else { continue }
             let nameData = e.subdata(in: 56..<128)
             let name = String(data: nameData, encoding: .utf16LittleEndian)?
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) ?? "?"
+            guard first <= last,
+                  first <= UInt64(Int.max / sector),
+                  last - first + 1 <= UInt64(Int.max / sector) else {
+                throw MirageError.io("\(name) has an invalid GPT partition range")
+            }
             parts.append(.init(name: name, offset: Int(first) * sector, size: Int(last - first + 1) * sector, source: nil))
         }
         return parts
     }
+    #endif
 
     static func gptEntry(name: String, first: Int, last: Int) -> Data {
         var e = Data()
@@ -533,6 +998,748 @@ public enum ImageBuilder {
         }
     }
 }
+
+#if canImport(Darwin)
+/// Descriptor-bound access to one device's managed backing image. The device
+/// and profile locks are part of every operation's authority.
+enum ManagedImageTransaction {
+    static func withRead<T>(library: MirageLibrary, device: VirtualDevice,
+                            role: DeviceStorage.ImageFile.Role,
+                            whileHoldingDevice deviceLock: DeviceLaunchLock,
+                            whileHoldingProfile profileLock: ProfileLaunchLock,
+                            body: (Int32, Int64) throws -> T) throws -> T {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock)
+        let directory = try openDeviceDirectory(library: library, deviceID: device.id)
+        defer { Darwin.close(directory.descriptor) }
+        let name = imageName(role)
+        let descriptor = name.withCString {
+            Darwin.openat(directory.descriptor, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard descriptor >= 0 else { throw imagePathError("open", role: role) }
+        defer { Darwin.close(descriptor) }
+        let info = try validateImage(descriptor, directory: directory.descriptor,
+                                    name: name, role: role)
+        try validateDirectory(directory)
+        return try body(descriptor, Int64(info.st_size))
+    }
+
+    static func create(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role, expectedSize: Int64,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        guard expectedSize > 0 else { throw MirageError.invalid("Managed image size must be positive") }
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock, role: role)
+        let directory = try openDeviceDirectory(library: library, deviceID: device.id)
+        defer { Darwin.close(directory.descriptor) }
+        let finalName = imageName(role)
+        try requireMissing(finalName, in: directory.descriptor, role: role)
+
+        let stageName = ".\(finalName).stage-\(UUID().uuidString.lowercased())"
+        let stageFD = stageName.withCString {
+            Darwin.openat(directory.descriptor, $0,
+                          O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard stageFD >= 0 else { throw MirageError.io("Cannot create a staged \(role.title) image") }
+        var published = false
+        defer {
+            if !published { removeOwnedStage(stageFD, name: stageName, directory: directory.descriptor) }
+            Darwin.close(stageFD)
+        }
+
+        _ = try validateImage(stageFD, directory: directory.descriptor,
+                              name: stageName, role: role)
+        try body(stageFD)
+        let staged = try validateImage(stageFD, directory: directory.descriptor,
+                                       name: stageName, role: role)
+        guard staged.st_size == expectedSize else {
+            throw MirageError.invalid("Staged \(role.title) image has an unexpected size")
+        }
+        guard fsync(stageFD) == 0 else { throw imagePathError("synchronize", role: role) }
+        try validateDirectory(directory)
+        try requireMissing(finalName, in: directory.descriptor, role: role)
+        try requireIdentity(staged, name: stageName, directory: directory.descriptor,
+                            message: "Staged \(role.title) image path changed before publish")
+        guard renameatx_np(directory.descriptor, stageName, directory.descriptor,
+                           finalName, UInt32(RENAME_EXCL)) == 0 else {
+            throw MirageError.io("Cannot publish new \(role.title) image without replacing an existing path")
+        }
+        published = true
+        _ = try validateImage(stageFD, directory: directory.descriptor,
+                              name: finalName, role: role)
+        guard fsync(directory.descriptor) == 0 else {
+            throw MirageError.io("Cannot synchronize the device directory after publishing \(role.title)")
+        }
+    }
+
+    static func update(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        try updateResult(library: library, device: device, role: role,
+                         whileHoldingDevice: deviceLock, whileHoldingProfile: profileLock,
+                         body: body)
+    }
+
+    @discardableResult
+    static func updateResult<T>(library: MirageLibrary, device: VirtualDevice,
+                                role: DeviceStorage.ImageFile.Role,
+                                whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                whileHoldingProfile profileLock: ProfileLaunchLock,
+                                expectedSize: Int64? = nil,
+                                publishWhen: (T) -> Bool = { _ in true },
+                                body: (Int32) throws -> T) throws -> T {
+        let update = try StagedUpdate.open(library: library, device: device, role: role,
+                                           deviceLock: deviceLock, profileLock: profileLock)
+        defer { update.close() }
+        let result = try body(update.descriptor)
+        if publishWhen(result) { try update.publish(expectedSize: expectedSize) }
+        return result
+    }
+
+    @discardableResult
+    static func updateResultAsync<T>(library: MirageLibrary, device: VirtualDevice,
+                                     role: DeviceStorage.ImageFile.Role,
+                                     whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                     whileHoldingProfile profileLock: ProfileLaunchLock,
+                                     expectedSize: Int64? = nil,
+                                     publishWhen: (T) -> Bool = { _ in true },
+                                     body: (Int32) async throws -> T) async throws -> T {
+        let update = try StagedUpdate.open(library: library, device: device, role: role,
+                                           deviceLock: deviceLock, profileLock: profileLock)
+        defer { update.close() }
+        let result = try await body(update.descriptor)
+        if publishWhen(result) { try update.publish(expectedSize: expectedSize) }
+        return result
+    }
+
+    private final class StagedUpdate {
+        let directory: OpenDirectory
+        let role: DeviceStorage.ImageFile.Role
+        let finalName: String
+        let stageName: String
+        let originalDescriptor: Int32
+        let descriptor: Int32
+        let originalInfo: stat
+        private var published = false
+        private var closed = false
+
+        private init(directory: OpenDirectory, role: DeviceStorage.ImageFile.Role,
+                     finalName: String, stageName: String, originalDescriptor: Int32,
+                     descriptor: Int32, originalInfo: stat) {
+            self.directory = directory
+            self.role = role
+            self.finalName = finalName
+            self.stageName = stageName
+            self.originalDescriptor = originalDescriptor
+            self.descriptor = descriptor
+            self.originalInfo = originalInfo
+        }
+
+        static func open(library: MirageLibrary, device: VirtualDevice,
+                         role: DeviceStorage.ImageFile.Role,
+                         deviceLock: DeviceLaunchLock,
+                         profileLock: ProfileLaunchLock) throws -> StagedUpdate {
+            try validateAuthority(library: library, device: device,
+                                  deviceLock: deviceLock, profileLock: profileLock, role: role)
+            let directory = try openDeviceDirectory(library: library, deviceID: device.id)
+            var originalDescriptor: Int32 = -1
+            var stageDescriptor: Int32 = -1
+            var createdStageName: String?
+            var cloneCreated = false
+            var cloneInfo = stat()
+            var cloneInfoVerified = false
+            do {
+                let finalName = imageName(role)
+                originalDescriptor = finalName.withCString {
+                    Darwin.openat(directory.descriptor, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                }
+                guard originalDescriptor >= 0 else { throw imagePathError("open", role: role) }
+                let originalInfo = try validateImage(originalDescriptor, directory: directory.descriptor,
+                                                      name: finalName, role: role)
+                let stageName = ".\(finalName).stage-\(UUID().uuidString.lowercased())"
+                createdStageName = stageName
+                guard fclonefileat(originalDescriptor, directory.descriptor, stageName, 0) == 0 else {
+                    throw MirageError.io("Cannot safely stage \(role.title) image for update: \(String(cString: strerror(errno)))")
+                }
+                cloneCreated = true
+                guard stageName.withCString({ fstatat(directory.descriptor, $0, &cloneInfo, AT_SYMLINK_NOFOLLOW) }) == 0,
+                      (cloneInfo.st_mode & S_IFMT) == S_IFREG,
+                      cloneInfo.st_uid == geteuid(), cloneInfo.st_dev == originalInfo.st_dev else {
+                    throw MirageError.io("Staged \(role.title) image path is not a verified clone")
+                }
+                cloneInfoVerified = true
+                stageDescriptor = stageName.withCString {
+                    Darwin.openat(directory.descriptor, $0, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+                }
+                guard stageDescriptor >= 0 else { throw imagePathError("open stage", role: role) }
+                let stagedInfo = try validateImage(stageDescriptor, directory: directory.descriptor,
+                                                   name: stageName, role: role)
+                guard stagedInfo.st_size == originalInfo.st_size else {
+                    throw MirageError.io("Staged \(role.title) image does not match its source size")
+                }
+                return StagedUpdate(directory: directory, role: role, finalName: finalName,
+                                    stageName: stageName, originalDescriptor: originalDescriptor,
+                                    descriptor: stageDescriptor, originalInfo: originalInfo)
+            } catch {
+                if stageDescriptor >= 0 {
+                    if let createdStageName {
+                        removeOwnedStage(stageDescriptor, name: createdStageName,
+                                         directory: directory.descriptor)
+                    }
+                    Darwin.close(stageDescriptor)
+                } else if cloneCreated, cloneInfoVerified, let createdStageName {
+                    removeOwnedStage(cloneInfo, name: createdStageName,
+                                     directory: directory.descriptor)
+                }
+                if originalDescriptor >= 0 { Darwin.close(originalDescriptor) }
+                Darwin.close(directory.descriptor)
+                throw error
+            }
+        }
+
+        func publish(expectedSize: Int64?) throws {
+            let verifiedStage = try validateImage(descriptor, directory: directory.descriptor,
+                                                  name: stageName, role: role)
+            let requiredSize = expectedSize ?? Int64(originalInfo.st_size)
+            guard requiredSize >= 0, verifiedStage.st_size == requiredSize else {
+                throw MirageError.io("Staged \(role.title) image has an unexpected size")
+            }
+            guard fsync(descriptor) == 0 else { throw imagePathError("synchronize", role: role) }
+            try validateDirectory(directory)
+            try requireIdentity(originalInfo, name: finalName, directory: directory.descriptor,
+                                message: "Managed \(role.title) image path changed before publish")
+            try requireIdentity(verifiedStage, name: stageName, directory: directory.descriptor,
+                                message: "Staged \(role.title) image path changed before publish")
+
+            guard renameatx_np(directory.descriptor, stageName, directory.descriptor,
+                               finalName, UInt32(RENAME_SWAP)) == 0 else {
+                throw MirageError.io("Cannot atomically publish staged \(role.title) image")
+            }
+            var publishedInfo = stat()
+            var displacedInfo = stat()
+            let publishedMatches = finalName.withCString {
+                fstatat(directory.descriptor, $0, &publishedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    sameFile(publishedInfo, verifiedStage)
+            }
+            let displacedMatches = stageName.withCString {
+                fstatat(directory.descriptor, $0, &displacedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    sameFile(displacedInfo, originalInfo)
+            }
+            guard publishedMatches, displacedMatches else {
+                throw MirageError.io("Managed \(role.title) image path changed during atomic publish; refusing further changes")
+            }
+            published = true
+            guard stageName.withCString({ unlinkat(directory.descriptor, $0, 0) }) == 0 else {
+                throw MirageError.io("Published \(role.title) image but could not remove its verified original stage")
+            }
+            guard fsync(directory.descriptor) == 0 else {
+                throw MirageError.io("Published \(role.title) image but could not synchronize its directory")
+            }
+        }
+
+        func close() {
+            guard !closed else { return }
+            closed = true
+            if !published {
+                removeOwnedStage(descriptor, name: stageName, directory: directory.descriptor)
+            }
+            Darwin.close(descriptor)
+            Darwin.close(originalDescriptor)
+            Darwin.close(directory.descriptor)
+        }
+
+        deinit { close() }
+    }
+
+    static func writeAll(_ descriptor: Int32, data: Data, offset: off_t) throws {
+        let complete = data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return data.isEmpty }
+            var written = 0
+            while written < buffer.count {
+                let count = pwrite(descriptor, base.advanced(by: written), buffer.count - written,
+                                   offset + off_t(written))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                written += count
+            }
+            return true
+        }
+        guard complete else {
+            throw MirageError.io("Cannot write staged managed image: \(String(cString: strerror(errno)))")
+        }
+    }
+
+    private struct OpenDirectory {
+        let descriptor: Int32
+        let path: String
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private static func validateAuthority(library: MirageLibrary, device: VirtualDevice,
+                                          deviceLock: DeviceLaunchLock,
+                                          profileLock: ProfileLaunchLock,
+                                          role: DeviceStorage.ImageFile.Role? = nil) throws {
+        try deviceLock.assertHeld(library: library, deviceID: device.id)
+        try profileLock.assertHeld(library: library, profileID: device.profileID)
+        guard let profile = library.profile(device.profileID) else {
+            throw MirageError.notFound("Device profile \(device.profileID) does not exist")
+        }
+        if let role {
+            let enabled: Bool
+            switch role {
+            case .mainNOR: enabled = profile.storage.mainNOR
+            case .sensorNOR: enabled = profile.storage.sensorNORSize != nil
+            case .nand: enabled = profile.storage.nand != nil
+            case .emmc: enabled = profile.storage.emmc != nil
+            }
+            guard enabled else {
+                throw MirageError.invalid("\(role.title) is not enabled by the device profile")
+            }
+        }
+        try RuntimeOwnerGate.requireInactive(library: library, device: device,
+                                             whileHolding: deviceLock)
+    }
+
+    static func validateDeviceDirectory(library: MirageLibrary, device: VirtualDevice,
+                                         whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                         whileHoldingProfile profileLock: ProfileLaunchLock) throws {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock)
+        let directory = try openDeviceDirectory(library: library, deviceID: device.id)
+        defer { Darwin.close(directory.descriptor) }
+        try validateDirectory(directory)
+    }
+
+    static func exists(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock) throws -> Bool {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock, role: role)
+        let directory = try openDeviceDirectory(library: library, deviceID: device.id)
+        defer { Darwin.close(directory.descriptor) }
+        let name = imageName(role)
+        var info = stat()
+        if name.withCString({ fstatat(directory.descriptor, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid() else {
+                throw MirageError.io("Managed \(role.title) path is not a user-owned regular file")
+            }
+            return true
+        }
+        guard errno == ENOENT else { throw imagePathError("inspect", role: role) }
+        return false
+    }
+
+    static func size(of descriptor: Int32) throws -> Int64 {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else {
+            throw MirageError.io("Managed image descriptor is not a regular file")
+        }
+        return Int64(info.st_size)
+    }
+
+    static func copy(from source: Int32, size: Int64, to destination: Int32) throws {
+        guard size >= 0 else { throw MirageError.invalid("Managed image size is invalid") }
+        var offset: Int64 = 0
+        var bytes = [UInt8](repeating: 0, count: 1 << 20)
+        while offset < size {
+            let wanted = Int(min(Int64(bytes.count), size - offset))
+            let count = bytes.withUnsafeMutableBytes { buffer -> Int in
+                guard let base = buffer.baseAddress else { return -1 }
+                var completed = 0
+                while completed < wanted {
+                    let result = pread(source, base.advanced(by: completed), wanted - completed,
+                                       off_t(offset + Int64(completed)))
+                    if result < 0 && errno == EINTR { continue }
+                    guard result > 0 else { return -1 }
+                    completed += result
+                }
+                return completed
+            }
+            guard count == wanted else { throw MirageError.io("Cannot read complete managed image descriptor") }
+            try ImageBuilder.writeAll(to: destination, data: Data(bytes.prefix(count)), offset: off_t(offset))
+            offset += Int64(count)
+        }
+    }
+
+    private static func imageName(_ role: DeviceStorage.ImageFile.Role) -> String {
+        switch role {
+        case .mainNOR: return "nor.img"
+        case .sensorNOR: return "sensor-nor.img"
+        case .nand: return "nand.img"
+        case .emmc: return "emmc.img"
+        }
+    }
+
+    private static func openDeviceDirectory(library: MirageLibrary, deviceID: UUID) throws -> OpenDirectory {
+        let deviceURL = library.deviceDirectory(deviceID).standardizedFileURL
+        let logicalPath = deviceURL.path
+        let path = try library.canonicalFilePath(for: deviceURL)
+        guard logicalPath.hasPrefix("/"), path.hasPrefix("/") else {
+            throw MirageError.invalid("Managed device path must be absolute")
+        }
+        var current = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard current >= 0 else { throw MirageError.io("Cannot open filesystem root for managed image access") }
+        for component in path.split(separator: "/").map(String.init) {
+            guard component != ".", component != ".." else {
+                Darwin.close(current)
+                throw MirageError.invalid("Managed device directory contains an unsafe path component")
+            }
+            let next = component.withCString {
+                Darwin.openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard next >= 0 else {
+                let error = MirageError.io("Cannot safely open managed device directory component \(component): \(String(cString: strerror(errno)))")
+                Darwin.close(current)
+                throw error
+            }
+            Darwin.close(current)
+            current = next
+        }
+        var opened = stat()
+        var named = stat()
+        guard fstat(current, &opened) == 0,
+              lstat(logicalPath, &named) == 0,
+              sameFile(opened, named),
+              (opened.st_mode & S_IFMT) == S_IFDIR,
+              opened.st_uid == geteuid(), opened.st_mode & mode_t(0o022) == 0 else {
+            Darwin.close(current)
+            throw MirageError.io("Managed device directory is not a stable private directory")
+        }
+        return OpenDirectory(descriptor: current, path: logicalPath,
+                             device: opened.st_dev, inode: opened.st_ino)
+    }
+
+    private static func validateDirectory(_ directory: OpenDirectory) throws {
+        var opened = stat()
+        var named = stat()
+        guard fstat(directory.descriptor, &opened) == 0,
+              lstat(directory.path, &named) == 0,
+              sameFile(opened, named),
+              opened.st_dev == directory.device, opened.st_ino == directory.inode,
+              (opened.st_mode & S_IFMT) == S_IFDIR else {
+            throw MirageError.io("Managed device directory changed during image operation")
+        }
+    }
+
+    private static func validateImage(_ descriptor: Int32, directory: Int32,
+                                      name: String, role: DeviceStorage.ImageFile.Role) throws -> stat {
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(directory, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              sameFile(opened, named),
+              (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_uid == geteuid(), opened.st_size >= 0 else {
+            throw MirageError.io("\(role.title) path changed or is not a user-owned regular file")
+        }
+        return opened
+    }
+
+    private static func requireMissing(_ name: String, in directory: Int32,
+                                       role: DeviceStorage.ImageFile.Role) throws {
+        var info = stat()
+        if name.withCString({ fstatat(directory, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0 {
+            throw MirageError.invalid("Refusing to replace existing \(role.title) image")
+        }
+        guard errno == ENOENT else { throw imagePathError("inspect destination", role: role) }
+    }
+
+    private static func requireIdentity(_ expected: stat, name: String, directory: Int32,
+                                        message: String) throws {
+        var named = stat()
+        guard name.withCString({ fstatat(directory, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              sameFile(expected, named) else { throw MirageError.io(message) }
+    }
+
+    private static func sameFile(_ lhs: stat, _ rhs: stat) -> Bool {
+        lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+    }
+
+    private static func removeOwnedStage(_ descriptor: Int32, name: String, directory: Int32) {
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(directory, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              sameFile(opened, named) else { return }
+        _ = name.withCString { unlinkat(directory, $0, 0) }
+    }
+
+    private static func removeOwnedStage(_ expected: stat, name: String, directory: Int32) {
+        var named = stat()
+        guard name.withCString({ fstatat(directory, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              sameFile(expected, named) else { return }
+        _ = name.withCString { unlinkat(directory, $0, 0) }
+    }
+
+    private static func imagePathError(_ operation: String,
+                                       role: DeviceStorage.ImageFile.Role) -> MirageError {
+        MirageError.io("Cannot \(operation) managed \(role.title) image: \(String(cString: strerror(errno)) )")
+    }
+}
+
+private enum StandaloneImageAccess {
+    struct OpenFile {
+        let descriptor: Int32
+        let parentDescriptor: Int32
+        let name: String
+        let path: String
+
+        func close() {
+            Darwin.close(descriptor)
+            Darwin.close(parentDescriptor)
+        }
+    }
+
+    static func makeStagingDirectory() throws -> URL {
+        let parent = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let staging = parent.appendingPathComponent("mirage-image-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        var info = stat()
+        guard lstat(staging.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == geteuid(), info.st_mode & mode_t(0o077) == 0 else {
+            throw MirageError.io("Standalone image staging directory is not private")
+        }
+        return staging
+    }
+
+    static func stageExternalFile(_ source: URL, in staging: URL, name: String,
+                                  library: MirageLibrary) throws -> URL {
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else {
+            throw MirageError.invalid("Invalid staging filename")
+        }
+        let destination = staging.appendingPathComponent(name)
+        try copyExternalFile(source, to: destination, library: library)
+        return destination
+    }
+
+    static func stageExternalTree(_ source: URL, in staging: URL, name: String,
+                                  library: MirageLibrary) throws -> URL {
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != "..",
+              try !library.isManagedDevicePath(source) else {
+            throw MirageError.invalid("Managed device paths cannot be used as standalone image inputs")
+        }
+        let canonicalPath = try library.canonicalFilePath(for: source)
+        let sourceFD = try openDirectory(canonicalPath)
+        defer { Darwin.close(sourceFD) }
+        var rootInfo = stat()
+        guard fstat(sourceFD, &rootInfo) == 0, (rootInfo.st_mode & S_IFMT) == S_IFDIR else {
+            throw MirageError.invalid("Standalone input tree must be a directory")
+        }
+        let canonical = URL(fileURLWithPath: canonicalPath, isDirectory: true)
+        let destination = staging.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        guard let enumerator = FileManager.default.enumerator(at: canonical,
+                                                              includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+            throw MirageError.io("Cannot enumerate standalone input tree")
+        }
+        let prefix = canonical.path.hasSuffix("/") ? canonical.path : canonical.path + "/"
+        for case let item as URL in enumerator {
+            let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isSymbolicLink != true else {
+                throw MirageError.invalid("Symbolic links are not accepted in standalone image inputs")
+            }
+            guard item.path.hasPrefix(prefix) else {
+                throw MirageError.invalid("Standalone input tree escaped its root")
+            }
+            let relative = String(item.path.dropFirst(prefix.count))
+            guard !relative.isEmpty, !relative.split(separator: "/").contains("..") else {
+                throw MirageError.invalid("Invalid relative path in standalone input tree")
+            }
+            let target = destination.appendingPathComponent(relative)
+            if values.isDirectory == true {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+            } else {
+                try copyExternalFile(item, to: target, library: library)
+            }
+        }
+        return destination
+    }
+
+    static func copyExternalFile(_ source: URL, to destination: URL,
+                                 library: MirageLibrary) throws {
+        let input = try openExternalFile(source, library: library)
+        defer { input.close() }
+        var info = stat()
+        guard fstat(input.descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else {
+            throw MirageError.invalid("Standalone image input must be a regular file")
+        }
+        try withExclusiveOutput(at: destination, library: library) { output in
+            try copy(input.descriptor, size: info.st_size, to: output)
+        }
+    }
+
+    static func openExternalFile(_ url: URL, library: MirageLibrary) throws -> OpenFile {
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Managed device paths cannot be used as standalone image inputs")
+        }
+        let canonical = try library.canonicalFilePath(for: url)
+        guard try !library.isManagedDevicePath(URL(fileURLWithPath: canonical)) else {
+            throw MirageError.invalid("Managed device paths cannot be used as standalone image inputs")
+        }
+        let name = (canonical as NSString).lastPathComponent
+        guard !name.isEmpty, name != "/", name != ".", name != ".." else {
+            throw MirageError.invalid("Standalone image input must name a file")
+        }
+        let parent = try openDirectory((canonical as NSString).deletingLastPathComponent)
+        let descriptor = name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard descriptor >= 0 else {
+            let error = MirageError.io("Cannot safely open standalone image input: \(String(cString: strerror(errno)))")
+            Darwin.close(parent)
+            throw error
+        }
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(parent, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
+              (opened.st_mode & S_IFMT) == S_IFREG,
+              try !library.isManagedDevicePath(URL(fileURLWithPath: descriptorPath(descriptor))) else {
+            let error = MirageError.invalid("Standalone input changed or resolves inside the managed device tree")
+            Darwin.close(descriptor)
+            Darwin.close(parent)
+            throw error
+        }
+        return OpenFile(descriptor: descriptor, parentDescriptor: parent, name: name, path: canonical)
+    }
+
+    static func withExclusiveOutput(at url: URL, library: MirageLibrary,
+                                    body: (Int32) throws -> Void) throws {
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Standalone image outputs cannot be placed inside the managed device tree")
+        }
+        let canonical = try library.canonicalFilePath(for: url)
+        guard try !library.isManagedDevicePath(URL(fileURLWithPath: canonical)) else {
+            throw MirageError.invalid("Standalone image outputs cannot be placed inside the managed device tree")
+        }
+        let name = (canonical as NSString).lastPathComponent
+        guard !name.isEmpty, name != "/", name != ".", name != ".." else {
+            throw MirageError.invalid("Standalone image output must name a file")
+        }
+        let parent = try openDirectory((canonical as NSString).deletingLastPathComponent)
+        let descriptor = name.withCString {
+            Darwin.openat(parent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard descriptor >= 0 else {
+            let error = MirageError.io("Cannot exclusively create standalone image output: \(String(cString: strerror(errno)))")
+            Darwin.close(parent)
+            throw error
+        }
+        var opened = stat()
+        var named = stat()
+        do {
+            guard fstat(descriptor, &opened) == 0,
+                  name.withCString({ fstatat(parent, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+                  opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
+                  (opened.st_mode & S_IFMT) == S_IFREG,
+                  try !library.isManagedDevicePath(URL(fileURLWithPath: descriptorPath(descriptor))) else {
+                throw MirageError.invalid("Standalone output changed or resolves inside the managed device tree")
+            }
+            try body(descriptor)
+            guard fsync(descriptor) == 0 else {
+                throw MirageError.io("Cannot synchronize standalone image output: \(String(cString: strerror(errno)))")
+            }
+            Darwin.close(descriptor)
+            Darwin.close(parent)
+        } catch {
+            var current = stat()
+            if name.withCString({ fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
+               current.st_dev == opened.st_dev, current.st_ino == opened.st_ino {
+                _ = name.withCString { unlinkat(parent, $0, 0) }
+            }
+            Darwin.close(descriptor)
+            Darwin.close(parent)
+            throw error
+        }
+    }
+
+    static func publish(_ generated: URL, at destination: URL, library: MirageLibrary) throws {
+        let input = try openExternalFile(generated, library: library)
+        defer { input.close() }
+        var info = stat()
+        guard fstat(input.descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else {
+            throw MirageError.io("Generated standalone image is not a regular file")
+        }
+        try withExclusiveOutput(at: destination, library: library) { output in
+            try copy(input.descriptor, size: info.st_size, to: output)
+        }
+    }
+
+    static func writeAll(_ descriptor: Int32, data: Data, offset: off_t) throws {
+        let result = data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return data.isEmpty }
+            var completed = 0
+            while completed < buffer.count {
+                let count = pwrite(descriptor, base.advanced(by: completed), buffer.count - completed,
+                                   offset + off_t(completed))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                completed += count
+            }
+            return true
+        }
+        guard result else { throw MirageError.io("Cannot write standalone image: \(String(cString: strerror(errno)))") }
+    }
+
+    private static func copy(_ source: Int32, size: off_t, to destination: Int32) throws {
+        var offset: off_t = 0
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while offset < size {
+            let wanted = Int(min(off_t(buffer.count), size - offset))
+            let count = buffer.withUnsafeMutableBytes { bytes -> Int in
+                guard let base = bytes.baseAddress else { return -1 }
+                while true {
+                    let n = pread(source, base, wanted, offset)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
+            }
+            guard count > 0 else { throw MirageError.io("Cannot read standalone image input") }
+            let data = Data(buffer.prefix(count))
+            try writeAll(destination, data: data, offset: offset)
+            offset += off_t(count)
+        }
+    }
+
+    private static func openDirectory(_ path: String) throws -> Int32 {
+        guard path.hasPrefix("/") else { throw MirageError.invalid("Directory path must be absolute") }
+        var descriptor = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw MirageError.io("Cannot open filesystem root") }
+        for component in path.split(separator: "/").map(String.init) {
+            let next = component.withCString {
+                Darwin.openat(descriptor, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            if next < 0 {
+                let error = MirageError.io("Cannot safely open standalone image directory component \(component) in \(path): \(String(cString: strerror(errno)))")
+                Darwin.close(descriptor)
+                throw error
+            }
+            Darwin.close(descriptor)
+            descriptor = next
+        }
+        return descriptor
+    }
+
+    private static func descriptorPath(_ descriptor: Int32) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(descriptor, F_GETPATH, &buffer) == 0 else { return "/" }
+        return String(cString: buffer)
+    }
+}
+#endif
 
 extension Data {
     func u32(_ off: Int) -> UInt32 {

@@ -44,8 +44,8 @@ public final class ExFATVolume: GuestFileSystem, @unchecked Sendable {
 
     public let isReadOnly: Bool
 
-    public init(url: URL, offset: UInt64, size: UInt64, writable: Bool) throws {
-        region = try ImageRegion(url: url, offset: offset, size: size, writable: writable)
+    init(handle: FileHandle, offset: UInt64, size: UInt64, writable: Bool) throws {
+        region = try ImageRegion(handle: handle, offset: offset, size: size, writable: writable)
         isReadOnly = !writable
         let boot = try region.read(0, 512)
         guard boot.subdata(in: 3..<11) == Data("EXFAT   ".utf8) else {
@@ -60,7 +60,7 @@ public final class ExFATVolume: GuestFileSystem, @unchecked Sendable {
         try loadMetadata()
     }
 
-    public static func isExFAT(url: URL, offset: UInt64) -> Bool {
+    static func isExFAT(url: URL, offset: UInt64) -> Bool {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
         guard (try? fh.seek(toOffset: offset + 3)) != nil, let d = try? fh.read(upToCount: 8) else { return false }

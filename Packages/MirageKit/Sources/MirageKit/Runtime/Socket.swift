@@ -93,8 +93,18 @@ public enum QEMUEndpoint: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let s = try decoder.singleValueContainer().decode(String.self)
         if s.hasPrefix("unix:") {
-            self = .unix(String(s.dropFirst(5)))
+            let path = String(s.dropFirst(5))
+            guard path.hasPrefix("/"), !path.utf8.contains(0),
+                  path.utf8.count < Self.unixPathCapacity else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                         debugDescription: "Invalid Unix endpoint path"))
+            }
+            self = .unix(path)
         } else if s.hasPrefix("tcp:"), let port = Int(s.dropFirst(4)) {
+            guard (1...65_535).contains(port) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                         debugDescription: "TCP endpoint port is out of range"))
+            }
             self = .tcp(port)
         } else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Bad endpoint \(s)"))
@@ -107,6 +117,14 @@ public enum QEMUEndpoint: Codable, Hashable, Sendable {
         case .unix(let path): try c.encode("unix:\(path)")
         case .tcp(let port): try c.encode("tcp:\(port)")
         }
+    }
+
+    private static var unixPathCapacity: Int {
+        #if os(Windows)
+        return 0
+        #else
+        return DeviceEndpoints.unixSocketPathCapacity
+        #endif
     }
 
     /// `-qmp` / `-gdb` value for a listening server.
@@ -142,6 +160,50 @@ public struct DeviceEndpoints: Codable, Hashable, Sendable {
     public var vnc: QEMUEndpoint
     public var console: QEMUEndpoint
     public var gdb: QEMUEndpoint
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case qmp, qmpAux, vnc, console, gdb
+    }
+
+    init(qmp: QEMUEndpoint, qmpAux: QEMUEndpoint, vnc: QEMUEndpoint,
+         console: QEMUEndpoint, gdb: QEMUEndpoint) {
+        self.qmp = qmp
+        self.qmpAux = qmpAux
+        self.vnc = vnc
+        self.console = console
+        self.gdb = gdb
+    }
+
+    public init(from decoder: Decoder) throws {
+        let all = try decoder.container(keyedBy: StrictEndpointJSONKey.self)
+        let expected = Set(CodingKeys.allCases.map(\.rawValue))
+        let actual = Set(all.allKeys.map(\.stringValue))
+        guard actual == expected else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                     debugDescription: "Endpoint keys do not match the strict schema"))
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        qmp = try container.decode(QEMUEndpoint.self, forKey: .qmp)
+        qmpAux = try container.decode(QEMUEndpoint.self, forKey: .qmpAux)
+        vnc = try container.decode(QEMUEndpoint.self, forKey: .vnc)
+        console = try container.decode(QEMUEndpoint.self, forKey: .console)
+        gdb = try container.decode(QEMUEndpoint.self, forKey: .gdb)
+        try validate()
+    }
+
+    public func validate() throws {
+        let values = [qmp, qmpAux, vnc, console, gdb]
+        guard Set(values).count == values.count else {
+            throw MirageError.invalid("Runtime endpoints must be unique")
+        }
+        let unixCount = values.filter { if case .unix = $0 { true } else { false } }.count
+        guard unixCount == 0 || unixCount == values.count else {
+            throw MirageError.invalid("Runtime endpoints must use one transport")
+        }
+        if case .tcp(let port) = vnc, !(5900...5999).contains(port) {
+            throw MirageError.invalid("VNC endpoint must be a loopback display port")
+        }
+    }
 
     /// The pathname capacity used by `sockaddr_un.sun_path` on this host.
     static var unixSocketPathCapacity: Int {
@@ -205,6 +267,14 @@ public struct DeviceEndpoints: Codable, Hashable, Sendable {
                                gdb: .unix(paths[4]))
         #endif
     }
+}
+
+private struct StrictEndpointJSONKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
 }
 
 /// A blocking stream socket (unix or TCP) with a few conveniences.

@@ -1,6 +1,21 @@
 import Foundation
 import Testing
 @testable import MirageKit
+#if canImport(Darwin)
+import Darwin
+#endif
+
+private func minimalGPTImage() -> Data {
+    var image = Data(count: 1024)
+    image.replaceSubrange(512..<520, with: Data("EFI PART".utf8))
+    var tableLBA = UInt64(2).littleEndian
+    var entryCount = UInt32(0).littleEndian
+    var entrySize = UInt32(128).littleEndian
+    withUnsafeBytes(of: &tableLBA) { image.replaceSubrange(584..<592, with: $0) }
+    withUnsafeBytes(of: &entryCount) { image.replaceSubrange(592..<596, with: $0) }
+    withUnsafeBytes(of: &entrySize) { image.replaceSubrange(596..<600, with: $0) }
+    return image
+}
 
 @Test func uuid5MatchesPython() {
     // python3 -c 'import uuid; print(uuid.uuid5(uuid.UUID("6f8a3c8e-1b70-4d2e-9a5e-0e3b7d1c1700"), "disk"))'
@@ -141,3 +156,134 @@ import Testing
     #expect(plan.call == 0x0c4c3002)
     #expect(plan.spawn == 0x0c4c96f4)
 }
+
+#if canImport(Darwin)
+@Test func managedDevicePathIsRejectedByStandaloneGPTReader() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirage-standalone-gpt-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let library = try MirageLibrary(root: root.appendingPathComponent("Library"))
+    let managedDirectory = library.devicesDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: managedDirectory, withIntermediateDirectories: true)
+    let managed = managedDirectory.appendingPathComponent("emmc.img")
+    let bytes = Data("managed-image".utf8)
+    try bytes.write(to: managed)
+
+    let external = root.appendingPathComponent("external.img")
+    try minimalGPTImage().write(to: external)
+    #expect(try ImageBuilder.readStandaloneGPT(at: external, library: library).isEmpty)
+
+    var directRejected = false
+    do { _ = try ImageBuilder.readStandaloneGPT(at: managed, library: library) }
+    catch { directRejected = true }
+    #expect(directRejected)
+    #expect(try Data(contentsOf: managed) == bytes)
+
+    let alias = root.appendingPathComponent("managed-alias.img")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: managed)
+    var symlinkRejected = false
+    do { _ = try ImageBuilder.readStandaloneGPT(at: alias, library: library) }
+    catch { symlinkRejected = true }
+    #expect(symlinkRejected)
+    #expect(try Data(contentsOf: managed) == bytes)
+}
+
+@Test func hostOutputDestinationGuardRejectsManagedPathsAndAllowsExternalExports() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirage-host-export-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let library = try MirageLibrary(root: root.appendingPathComponent("Library"))
+    let managedDirectory = library.devicesDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: managedDirectory, withIntermediateDirectories: true)
+    let managedOutput = managedDirectory.appendingPathComponent("export.bin")
+    let managedBytes = Data("protected managed image".utf8)
+    try managedBytes.write(to: managedOutput)
+
+    let externalOutput = root.appendingPathComponent("export.bin")
+    try library.validateHostOutputDestination(externalOutput)
+
+    var directRejected = false
+    do { try library.validateHostOutputDestination(managedOutput) }
+    catch { directRejected = true }
+    #expect(directRejected)
+    #expect(try Data(contentsOf: managedOutput) == managedBytes)
+
+    let managedAlias = root.appendingPathComponent("managed-alias", isDirectory: true)
+    try FileManager.default.createSymbolicLink(at: managedAlias, withDestinationURL: library.devicesDirectory)
+    var aliasRejected = false
+    do { try library.validateHostOutputDestination(managedAlias.appendingPathComponent("new-export.bin")) }
+    catch { aliasRejected = true }
+    #expect(aliasRejected)
+    #expect(!FileManager.default.fileExists(atPath: managedAlias.appendingPathComponent("new-export.bin").path))
+    #expect(try Data(contentsOf: managedOutput) == managedBytes)
+}
+
+@Test func standaloneImageIORejectsManagedPathsBeforeIO() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirage-standalone-io-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let library = try MirageLibrary(root: root.appendingPathComponent("Library"))
+    let managedDirectory = library.devicesDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: managedDirectory, withIntermediateDirectories: true)
+    let existingOutput = managedDirectory.appendingPathComponent("nor.img")
+    let original = Data("do-not-overwrite".utf8)
+    try original.write(to: existingOutput)
+    let missingOutput = managedDirectory.appendingPathComponent("new-nor.img")
+
+    var existingRejected = false
+    do {
+        try ImageBuilder.buildStandaloneNOR(at: existingOutput, size: 4096,
+                                            part: DeviceProfile.p67.storage.factory,
+                                            properties: [], library: library)
+    } catch { existingRejected = true }
+    #expect(existingRejected)
+    #expect(try Data(contentsOf: existingOutput) == original)
+
+    var missingRejected = false
+    do {
+        try ImageBuilder.buildStandaloneNOR(at: missingOutput, size: 4096,
+                                            part: DeviceProfile.p67.storage.factory,
+                                            properties: [], library: library)
+    } catch { missingRejected = true }
+    #expect(missingRejected)
+    #expect(!FileManager.default.fileExists(atPath: missingOutput.path))
+
+    let resource = managedDirectory.appendingPathComponent("resource.bin")
+    try original.write(to: resource)
+    let externalOutput = root.appendingPathComponent("nand.img")
+    var managedInputRejected = false
+    do {
+        try ImageBuilder.buildStandaloneNAND(at: externalOutput, spec: DeviceProfile.q65.storage.nand!,
+                                             resource: resource, systemDir: nil, library: library)
+    } catch { managedInputRejected = true }
+    #expect(managedInputRejected)
+    #expect(!FileManager.default.fileExists(atPath: externalOutput.path))
+    #expect(try Data(contentsOf: existingOutput) == original)
+}
+
+@Test func standaloneGPTUsesSameDescriptorAcrossPathReplacement() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirage-gpt-race-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let library = try MirageLibrary(root: root.appendingPathComponent("Library"))
+    let managedDirectory = library.devicesDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: managedDirectory, withIntermediateDirectories: true)
+    let managed = managedDirectory.appendingPathComponent("emmc.img")
+    let managedBytes = Data("protected-managed-image".utf8)
+    try managedBytes.write(to: managed)
+    let external = root.appendingPathComponent("external.img")
+    try minimalGPTImage().write(to: external)
+
+    var pathReplaced = false
+    var refusedOrReadOriginal = false
+    do {
+        let result = try ImageBuilder.readStandaloneGPT(at: external, library: library) {
+            try FileManager.default.removeItem(at: external)
+            try FileManager.default.createSymbolicLink(at: external, withDestinationURL: managed)
+            pathReplaced = true
+        }
+        refusedOrReadOriginal = result.isEmpty
+    } catch {
+        refusedOrReadOriginal = true
+    }
+    #expect(pathReplaced)
+    #expect(refusedOrReadOriginal)
+    #expect(try Data(contentsOf: managed) == managedBytes)
+}
+#endif

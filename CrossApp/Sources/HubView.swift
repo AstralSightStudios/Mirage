@@ -185,7 +185,7 @@ struct DeviceToolbar: View {
             .disabled(session.state != .running && session.state != .paused)
             Menu("More") {
                 Button("Restart") { model.restart(device.id) }.disabled(!active)
-                Button("Force Quit") { session.forceQuit() }.disabled(!active)
+                Button("Force Quit") { model.forceQuit(device.id) }.disabled(!active)
                 Divider()
                 Button("Save Screenshot") { screenshot(session) }.disabled(!active)
                 Button("Show Logs") { revealFile?(model.library.paths(for: device).logs) }

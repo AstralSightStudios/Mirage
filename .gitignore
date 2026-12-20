@@ -15,6 +15,7 @@ AstroBoxBridge/target/
 
 # Local scratches and caches
 .scratch/
+mirageenv/
 .DS_Store
 *.swp
 *~

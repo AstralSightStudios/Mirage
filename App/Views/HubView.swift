@@ -211,7 +211,7 @@ private struct DeviceToolbar: ToolbarContent {
                 } else {
                     Button("Pause") { Task { await session.pause() } }.disabled(session.state != .running)
                 }
-                Button("Force Quit") { session.forceQuit() }.disabled(!active)
+                Button("Force Quit") { model.forceQuit(device.id) }.disabled(!active)
                 Divider()
                 Button("Copy QEMU Command Line") {
                     NSPasteboard.general.clearContents()

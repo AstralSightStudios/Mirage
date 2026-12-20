@@ -124,21 +124,22 @@ public struct LaunchPlan: Sendable {
     /// Aux QMP socket for tools (miragectl) while Mirage holds the main one.
     public var auxQMPSocket: URL { paths.runtime.appendingPathComponent("qmp-aux.sock") }
 
-    public static func make(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
-                            library: MirageLibrary, qemu: URL) throws -> LaunchPlan {
+    static func make(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
+                     library: MirageLibrary, qemu: URL, shellOverride: Bool? = nil) throws -> LaunchPlan {
         try build(device: device, profile: profile, firmware: firmware, library: library,
-                  qemu: qemu, endpoints: nil)
+                  qemu: qemu, endpoints: nil, shellOverride: shellOverride)
     }
 
     /// Builds a launch plan using persisted or test-fixture endpoints.
     static func make(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
                      library: MirageLibrary, qemu: URL, endpoints: DeviceEndpoints) throws -> LaunchPlan {
         try build(device: device, profile: profile, firmware: firmware, library: library,
-                  qemu: qemu, endpoints: endpoints)
+                  qemu: qemu, endpoints: endpoints, shellOverride: nil)
     }
 
     private static func build(device: VirtualDevice, profile: DeviceProfile, firmware: Firmware,
-                              library: MirageLibrary, qemu: URL, endpoints endpointOverride: DeviceEndpoints?) throws -> LaunchPlan {
+                              library: MirageLibrary, qemu: URL, endpoints endpointOverride: DeviceEndpoints?,
+                              shellOverride: Bool?) throws -> LaunchPlan {
         let paths = library.paths(for: device)
         let fwDir = library.firmwareDirectory(firmware.id)
         let ap = fwDir.appendingPathComponent("vela_ap.bin")
@@ -183,7 +184,8 @@ public struct LaunchPlan: Sendable {
                          "-global", "driver=bes.btss,property=chardev,value=bt"]
             }
         }
-        if device.options.shell {
+        let shell = shellOverride ?? device.options.shell
+        if shell {
             args += ["-S", "-gdb", endpoints.gdb.serverOption]
         }
         // Keymaps directory for VNC so QEMU never fails with missing 'en-us' keymap
@@ -212,7 +214,7 @@ public struct LaunchPlan: Sendable {
         for t in device.options.traceEvents where !t.isEmpty { args += ["-trace", t] }
         args += device.options.extraArguments.filter { !$0.isEmpty }
         return LaunchPlan(executable: qemu, arguments: args, workingDirectory: paths.root, paths: paths,
-                          endpoints: endpoints, bluetoothPort: btPort, shell: device.options.shell, firmwareImage: ap)
+                          endpoints: endpoints, bluetoothPort: btPort, shell: shell, firmwareImage: ap)
     }
 
     /// QEMU option values escape commas by doubling them.

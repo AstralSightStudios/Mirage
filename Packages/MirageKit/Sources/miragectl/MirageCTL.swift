@@ -236,12 +236,18 @@ func run() async throws {
         var opts = RuntimeOptions()
         opts.shell = !args.flags.contains("no-shell")
         var d = try library.makeDevice(name: name, firmware: fw, profile: profile, binding: binding, options: opts)
-        try library.saveDevice(d)
+        let creationLock = try DeviceLaunchLock.acquire(for: library.paths(for: d))
+        defer { creationLock.release() }
+        try library.saveDevice(d, whileHolding: creationLock)
+        creationLock.release()
         let p = ProgressLine()
         do {
             try await DeviceStorage(library: library).provision(&d) { p.update($0, $1) }
         } catch {
-            try? library.deleteDevice(d.id)
+            if let cleanupLock = try? DeviceLaunchLock.acquire(for: library.paths(for: d)) {
+                defer { cleanupLock.release() }
+                try? library.deleteDevice(d.id, whileHolding: cleanupLock)
+            }
             throw error
         }
         p.done()
@@ -253,14 +259,19 @@ func run() async throws {
         print("name:      \(d.name)\nid:        \(d.id.uuidString)\nprofile:   \(d.profileID)\nfirmware:  \(d.firmwareID)")
         print("did:       \(d.identity.did)\nserial:    \(d.identity.serial)\nbt addr:   \(d.identity.bluetoothAddress)")
         print("bound:     \(d.binding.bound)  authkey \(d.binding.authKey)")
-        if let p = library.profile(d.profileID) {
-            for img in storage.images(of: d, profile: p) {
-                print("\(img.role.title.padding(toLength: 11, withPad: " ", startingAt: 0)) \(img.exists ? "\(bytes(img.size)) (\(bytes(img.allocated)) on disk)" : "missing")  \(img.url.path)")
+        do {
+            let snapshot = try await storage.inspectOffline(deviceID: d.id)
+            for image in snapshot.images {
+                print("\(image.role.title.padding(toLength: 11, withPad: " ", startingAt: 0)) \(image.exists ? "\(bytes(image.size)) (\(bytes(image.allocated)) on disk)" : "missing")")
             }
-        }
-        if let props = try? storage.readFactory(of: d) {
-            print("factory.prop:")
-            for p in props { print("  \(p.key)=\(p.value)") }
+            if let error = snapshot.factoryError {
+                print("factory.prop: unavailable (\(error))")
+            } else {
+                print("factory.prop:")
+                for property in snapshot.factoryProperties { print("  \(property.key)=\(property.value)") }
+            }
+        } catch {
+            print("storage: unavailable (\(error.localizedDescription))")
         }
         if let r = RuntimeRecord.live(at: library.paths(for: d).runtimeFile) {
             print("running:   pid \(r.pid), started \(r.startedAt)\(r.bluetoothPort.map { ", Bluetooth bridge 127.0.0.1:\($0)" } ?? "")")
@@ -275,13 +286,19 @@ func run() async throws {
 
     case "delete":
         let d = device()
-        if RuntimeRecord.live(at: library.paths(for: d).runtimeFile) != nil { fail("\(d.name) is running") }
-        try library.deleteDevice(d.id)
+        let launchLock = try DeviceLaunchLock.acquire(for: library.paths(for: d))
+        defer { launchLock.release() }
+        if FileManager.default.fileExists(atPath: library.paths(for: d).runtimeFile.path) {
+            guard let record = RuntimeRecord.read(from: library.paths(for: d).runtimeFile) else {
+                fail("\(d.name) has a malformed runtime record; refusing to delete")
+            }
+            if HostProcess.isAlive(record.pid) { fail("\(d.name) is running") }
+        }
+        try library.deleteDevice(d.id, whileHolding: launchLock)
         print("deleted \(d.name)")
 
     case "boot":
         var d = device()
-        if args.flags.contains("no-shell") { d.options.shell = false; try library.saveDevice(d) }
         let s = DeviceSession(deviceID: d.id, library: library)
         if await s.attachIfRunning(channels: []) { fail("\(d.name) is already running") }
         try await s.start()
@@ -301,17 +318,20 @@ func run() async throws {
         let d = device()
         let s = await session(for: d, library, channels: [.qmp])
         guard s.state.isActive else { fail("\(d.name) is not running") }
-        await s.shutdown()
+        try await s.shutdown()
+        guard s.state == .stopped else { fail("QEMU did not confirm shutdown") }
         print("shut down \(d.name)")
 
     case "screenshot":
         let d = device()
         guard args.positional.count > 1 else { fail("missing FILE") }
+        let output = URL(fileURLWithPath: args.positional[1])
+        try library.validateHostOutputDestination(output)
         let s = await session(for: d, library, channels: [.vnc])
         guard s.state.isActive else { fail("\(d.name) is not running") }
         await waitForScreen(s)
         guard let png = s.screenshotPNG() else { fail("no screen") }
-        try png.write(to: URL(fileURLWithPath: args.positional[1]))
+        try png.write(to: output)
         print("\(s.latestFrame.map { "\($0.width)x\($0.height)" } ?? "") -> \(args.positional[1])")
 
     case "view":
@@ -397,8 +417,11 @@ func run() async throws {
         let needConsole = sub != "volumes" && pos.count >= 2 && pos[1] == "live"
         let s = await session(for: d, library, channels: needConsole ? [.console] : [])
         if sub == "volumes" {
-            if s.state.isActive { print("live       /        the running device's file tree (NSH)") }
-            for v in DeviceFiles.volumes(of: d, profile: profile, library: library) {
+            if s.state.isActive {
+                print("live       /        the running device's file tree (NSH)")
+                return
+            }
+            for v in try DeviceFiles.offlineVolumes(library: library, deviceID: d.id) {
                 let flags = (v.writable ? "rw" : "ro") + (v.replaceable ? ", replaceable" : "")
                 print(String(format: "%-12@ %-18@ %-7@ %6lld MiB  %@", v.name as NSString, (v.mountPoint ?? "-") as NSString,
                              v.format.rawValue as NSString, v.size >> 20, flags as NSString))
@@ -406,55 +429,68 @@ func run() async throws {
             return
         }
         guard pos.count >= 2 else { fail("fs \(sub) DEVICE VOLUME ...") }
-        let fs: GuestFileSystem
         let volumeName = pos[1]
+        let progress = ProgressLine()
+        let execute: (GuestFileSystem) async throws -> Void = { fs in
+            switch sub {
+            case "ls":
+                for e in try await fs.list(pos.count > 2 ? pos[2] : "/") {
+                    print(String(format: "%@ %10lld  %@%@", (e.mode ?? (e.isDirectory ? "d---------" : "----------")) as NSString,
+                                 e.size, e.name as NSString, e.isDirectory ? "/" : ""))
+                }
+            case "get":
+                guard pos.count >= 3 else { fail("fs get DEVICE VOLUME PATH [OUT]") }
+                let output: URL?
+                if pos.count > 3 {
+                    let destination = URL(fileURLWithPath: pos[3])
+                    try library.validateHostOutputDestination(destination)
+                    output = destination
+                } else {
+                    output = nil
+                }
+                let data = try await fs.read(pos[2]) { progress.update($0, pos[2]) }
+                progress.done()
+                if let output {
+                    try data.write(to: output)
+                } else {
+                    FileHandle.standardOutput.write(data)
+                }
+            case "put":
+                guard pos.count >= 4 else { fail("fs put DEVICE VOLUME FILE PATH") }
+                let data = try Data(contentsOf: URL(fileURLWithPath: pos[2]))
+                try await fs.write(pos[3], data: data) { progress.update($0, pos[3]) }
+                progress.done()
+            case "mkdir":
+                guard pos.count >= 3 else { fail("fs mkdir DEVICE VOLUME PATH") }
+                try await fs.createDirectory(pos[2])
+            case "rm":
+                guard pos.count >= 3 else { fail("fs rm DEVICE VOLUME PATH") }
+                try await fs.remove(pos[2])
+            case "mv":
+                guard pos.count >= 4 else { fail("fs mv DEVICE VOLUME PATH NEWPATH") }
+                try await fs.rename(pos[2], to: pos[3])
+            default:
+                fail("unknown fs command \(sub)")
+            }
+        }
         if volumeName == "live" {
             guard s.state.isActive else { fail("\(d.name) is not running") }
             guard s.consoleConnected else { fail("the console is in use (Mirage holds it?)") }
             let shell = ShellFileSystem(session: s, unstatable: DeviceFiles.unstatableDirectories(profile: profile))
             try await shell.connect()
-            fs = shell
+            try await execute(shell)
         } else {
             guard !s.state.isActive else { fail("\(d.name) is running; use the volume \"live\" or shut it down") }
-            guard let v = DeviceFiles.volumes(of: d, profile: profile, library: library).first(where: { $0.name == volumeName || $0.mountPoint == volumeName }) else {
-                fail("no volume \(volumeName)")
-            }
             if sub == "replace" {
                 guard pos.count >= 3 else { fail("fs replace DEVICE VOLUME IMAGE") }
-                try DeviceFiles.replaceImage(v, with: URL(fileURLWithPath: pos[2]), profile: profile)
-                print("replaced \(v.title)")
+                try DeviceFiles.replaceOfflineImage(library: library, deviceID: d.id,
+                                                    volumeName: volumeName,
+                                                    with: URL(fileURLWithPath: pos[2]))
+                print("replaced \(volumeName)")
                 return
             }
-            fs = try DeviceFiles.open(v, profile: profile)
-        }
-        let progress = ProgressLine()
-        switch sub {
-        case "ls":
-            for e in try await fs.list(pos.count > 2 ? pos[2] : "/") {
-                print(String(format: "%@ %10lld  %@%@", (e.mode ?? (e.isDirectory ? "d---------" : "----------")) as NSString,
-                             e.size, e.name as NSString, e.isDirectory ? "/" : ""))
-            }
-        case "get":
-            guard pos.count >= 3 else { fail("fs get DEVICE VOLUME PATH [OUT]") }
-            let data = try await fs.read(pos[2]) { progress.update($0, pos[2]) }
-            progress.done()
-            if pos.count > 3 { try data.write(to: URL(fileURLWithPath: pos[3])) } else { FileHandle.standardOutput.write(data) }
-        case "put":
-            guard pos.count >= 4 else { fail("fs put DEVICE VOLUME FILE PATH") }
-            let data = try Data(contentsOf: URL(fileURLWithPath: pos[2]))
-            try await fs.write(pos[3], data: data) { progress.update($0, pos[3]) }
-            progress.done()
-        case "mkdir":
-            guard pos.count >= 3 else { fail("fs mkdir DEVICE VOLUME PATH") }
-            try await fs.createDirectory(pos[2])
-        case "rm":
-            guard pos.count >= 3 else { fail("fs rm DEVICE VOLUME PATH") }
-            try await fs.remove(pos[2])
-        case "mv":
-            guard pos.count >= 4 else { fail("fs mv DEVICE VOLUME PATH NEWPATH") }
-            try await fs.rename(pos[2], to: pos[3])
-        default:
-            fail("unknown fs command \(sub)")
+            try await DeviceFiles.withOfflineFileSystem(library: library, deviceID: d.id,
+                                                        volumeName: volumeName, operation: execute)
         }
 
     case "console":
@@ -509,7 +545,6 @@ func run() async throws {
             }
             let part = args.value("part") == "sensor" ? DeviceProfile.q63.storage.factory : profileArg(args).storage.factory
             let url = URL(fileURLWithPath: out)
-            try ImageBuilder.createErasedNOR(at: url, size: size)
             var props: [FactoryIdentity.Property] = [
                 .init(key: "ro.factory.did", value: args.value("did") ?? "1503000001"),
                 .init(key: "ro.factory.psn", value: args.value("psn") ?? "QEMU15030000000001"),
@@ -520,26 +555,30 @@ func run() async throws {
                 guard parts.count == 2 else { fail("--prop KEY=VALUE") }
                 props.append(.init(key: String(parts[0]), value: String(parts[1])))
             }
-            try ImageBuilder.writeFactory(into: url, part: part, properties: props)
+            try ImageBuilder.buildStandaloneNOR(at: url, size: size, part: part,
+                                                properties: props, library: library)
             print("\(out): factory.prop at 0x\(String(part.offset, radix: 16))")
         case "nand":
             guard let out = pos.first else { fail("image nand OUT [--profile ID] (--resource FILE | --system DIR)") }
             let profile = profileArg(args)
             guard let spec = profile.storage.nand else { fail("\(profile.id) has no NAND") }
             let p = ProgressLine()
-            try ImageBuilder.buildNAND(at: URL(fileURLWithPath: out), spec: spec,
-                                       resource: args.value("resource").map { URL(fileURLWithPath: $0) },
-                                       systemDir: args.value("system").map { URL(fileURLWithPath: $0) }) { p.update($0, $1) }
+            try ImageBuilder.buildStandaloneNAND(at: URL(fileURLWithPath: out), spec: spec,
+                                                 resource: args.value("resource").map { URL(fileURLWithPath: $0) },
+                                                 systemDir: args.value("system").map { URL(fileURLWithPath: $0) },
+                                                 library: library) { p.update($0, $1) }
             p.done()
         case "emmc":
             guard pos.count >= 2 else { fail("image emmc OUT FIRMWARE_DIR") }
             let p = ProgressLine()
-            try ImageBuilder.buildEMMC(at: URL(fileURLWithPath: pos[0]), spec: DeviceProfile.q63.storage.emmc!,
-                                       firmwareDirectory: URL(fileURLWithPath: pos[1])) { p.update($0, $1) }
+            try ImageBuilder.buildStandaloneEMMC(at: URL(fileURLWithPath: pos[0]),
+                                                 spec: DeviceProfile.q63.storage.emmc!,
+                                                 firmwareDirectory: URL(fileURLWithPath: pos[1]),
+                                                 library: library) { p.update($0, $1) }
             p.done()
         case "gpt":
             guard let f = pos.first else { fail("image gpt FILE") }
-            for part in try ImageBuilder.readGPT(URL(fileURLWithPath: f)) {
+            for part in try ImageBuilder.readStandaloneGPT(at: URL(fileURLWithPath: f), library: library) {
                 print(String(format: "%-12@ 0x%09lx %6d MiB", part.name as NSString, part.offset, part.size >> 20))
             }
         default:

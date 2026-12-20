@@ -72,8 +72,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             Task { @MainActor in
-                await model.shutdownAll()
-                sender.reply(toApplicationShouldTerminate: true)
+                do {
+                    try await model.shutdownAll()
+                    sender.reply(toApplicationShouldTerminate: true)
+                } catch {
+                    let failure = NSAlert()
+                    failure.messageText = "Couldn’t shut down every device"
+                    failure.informativeText = error.localizedDescription
+                    failure.addButton(withTitle: "OK")
+                    failure.runModal()
+                    sender.reply(toApplicationShouldTerminate: false)
+                }
             }
             return .terminateLater
         case .alertSecondButtonReturn:

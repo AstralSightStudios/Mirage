@@ -34,6 +34,8 @@
 		E0D806B9AE17654D6F5B684F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DFBE0B053EDA634D3EF481A2 /* Assets.xcassets */; };
 		F8694AC5C4C3DF5BA1CC2901 /* HubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E8D58DAADF6C500FD0ED481 /* HubView.swift */; };
 		FC8987CAF3A13F5D4EA5D164 /* AppsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21ECF0E289D29B85D2540CA2 /* AppsTab.swift */; };
+		A61D8E4C5B2F4097A0010001 /* AppModelQ64GLBootTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61D8E4C5B2F4097A0010003 /* AppModelQ64GLBootTests.swift */; };
+		A61D8E4C5B2F4097A0010002 /* MirageKit in Frameworks */ = {isa = PBXBuildFile; productRef = BE87711245061830718926B6 /* MirageKit */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -67,9 +69,19 @@
 		EEC55B15ACA82A998C028795 /* FilesWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesWindow.swift; sourceTree = "<group>"; };
 		F3937192ED9C13F0E8A2250F /* Mirage-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Mirage-Bridging-Header.h"; sourceTree = "<group>"; };
 		F7BC361DCB0A1E02AF74A7F3 /* ChromeGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeGeometry.swift; sourceTree = "<group>"; };
+		A61D8E4C5B2F4097A0010003 /* AppModelQ64GLBootTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelQ64GLBootTests.swift; sourceTree = "<group>"; };
+		A61D8E4C5B2F4097A0010004 /* MirageAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MirageAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		A61D8E4C5B2F4097A0010009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A61D8E4C5B2F4097A0010002 /* MirageKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		D685DA08310A8C12F6E29BB0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -126,8 +138,17 @@
 			isa = PBXGroup;
 			children = (
 				1F1B24601B3BA9FBB7FA9EBA /* Mirage.app */,
+				A61D8E4C5B2F4097A0010004 /* MirageAppTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		A61D8E4C5B2F4097A0010005 /* AppTests */ = {
+			isa = PBXGroup;
+			children = (
+				A61D8E4C5B2F4097A0010003 /* AppModelQ64GLBootTests.swift */,
+			);
+			path = AppTests;
 			sourceTree = "<group>";
 		};
 		4C2596A7ABAEF798C6018379 /* Resources */ = {
@@ -165,6 +186,7 @@
 			isa = PBXGroup;
 			children = (
 				FB3DF8D88E1F11D8D6123772 /* App */,
+				A61D8E4C5B2F4097A0010005 /* AppTests */,
 				FD5E879AF466A9F9F342EACF /* Packages */,
 				3E514C3C34FE85763C0BDEC4 /* Products */,
 			);
@@ -225,6 +247,27 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		A61D8E4C5B2F4097A0010006 /* MirageAppTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A61D8E4C5B2F4097A001000F /* Build configuration list for PBXNativeTarget "MirageAppTests" */;
+			buildPhases = (
+				A61D8E4C5B2F4097A0010008 /* Sources */,
+				A61D8E4C5B2F4097A0010009 /* Frameworks */,
+				A61D8E4C5B2F4097A001000A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A61D8E4C5B2F4097A001000B /* PBXTargetDependency */,
+			);
+			name = MirageAppTests;
+			packageProductDependencies = (
+				BE87711245061830718926B6 /* MirageKit */,
+			);
+			productName = MirageAppTests;
+			productReference = A61D8E4C5B2F4097A0010004 /* MirageAppTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		B48E88F0AED84BCCAF04F865 /* Mirage */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = FE72F8760A20C3845CB01CE3 /* Build configuration list for PBXNativeTarget "Mirage" */;
@@ -260,6 +303,9 @@
 					B48E88F0AED84BCCAF04F865 = {
 						ProvisioningStyle = Automatic;
 					};
+					A61D8E4C5B2F4097A0010006 = {
+						TestTargetID = B48E88F0AED84BCCAF04F865;
+					};
 				};
 			};
 			buildConfigurationList = FA753B8BD8333853E63810A1 /* Build configuration list for PBXProject "Mirage" */;
@@ -281,11 +327,19 @@
 			projectRoot = "";
 			targets = (
 				B48E88F0AED84BCCAF04F865 /* Mirage */,
+				A61D8E4C5B2F4097A0010006 /* MirageAppTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		A61D8E4C5B2F4097A001000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		B357F57091F2F21E65636BD7 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -339,6 +393,14 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		A61D8E4C5B2F4097A0010008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A61D8E4C5B2F4097A0010001 /* AppModelQ64GLBootTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		454DA222E1FEEBC5F51C41C4 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -371,7 +433,71 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXContainerItemProxy section */
+		A61D8E4C5B2F4097A001000C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 64BB6AA7F87D7B7DEDE3C3FE /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B48E88F0AED84BCCAF04F865;
+			remoteInfo = Mirage;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		A61D8E4C5B2F4097A001000B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B48E88F0AED84BCCAF04F865 /* Mirage */;
+			targetProxy = A61D8E4C5B2F4097A001000C /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin XCBuildConfiguration section */
+		A61D8E4C5B2F4097A001000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_TESTABILITY = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = moe.astralsight.mirage.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Mirage.app/Contents/MacOS/Mirage";
+				TEST_TARGET_NAME = Mirage;
+			};
+			name = Debug;
+		};
+		A61D8E4C5B2F4097A001000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_TESTABILITY = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = moe.astralsight.mirage.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Mirage.app/Contents/MacOS/Mirage";
+				TEST_TARGET_NAME = Mirage;
+			};
+			name = Release;
+		};
 		79C1EAB9F8AFBD873672F40F /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -382,6 +508,7 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/AstroBoxBridge/include";
 				INFOPLIST_FILE = App/Resources/Info.plist;
@@ -389,7 +516,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/AstroBoxBridge/target/release";
+				LIBRARY_SEARCH_PATHS = "$(DERIVED_FILE_DIR)/companion-core-target/release";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -555,7 +682,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/AstroBoxBridge/target/release";
+				LIBRARY_SEARCH_PATHS = "$(DERIVED_FILE_DIR)/companion-core-target/release";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -588,6 +715,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		A61D8E4C5B2F4097A001000F /* Build configuration list for PBXNativeTarget "MirageAppTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A61D8E4C5B2F4097A001000D /* Debug */,
+				A61D8E4C5B2F4097A001000E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		FA753B8BD8333853E63810A1 /* Build configuration list for PBXProject "Mirage" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

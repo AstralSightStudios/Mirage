@@ -57,7 +57,10 @@ final class FileBrowser {
     }
 
     var device: VirtualDevice? { model.device(deviceID) }
-    var canWrite: Bool { fs.map { !$0.isReadOnly } ?? false }
+    var canWrite: Bool {
+        if case .volume(let volume)? = source { return volume.writable && !live }
+        return fs.map { !$0.isReadOnly } ?? false
+    }
     var canGoBack: Bool { !back.isEmpty }
     var replaceableVolume: DeviceVolume? {
         if case .volume(let v) = source, v.replaceable { return v }
@@ -105,7 +108,13 @@ final class FileBrowser {
             await open(.live, path: "/")
         } else {
             live = false
-            volumes = DeviceFiles.volumes(of: device, profile: profile, library: model.library)
+            do {
+                volumes = try DeviceFiles.offlineVolumes(library: model.library, deviceID: deviceID)
+            } catch {
+                source = nil
+                notice = error.localizedDescription
+                return
+            }
             if case .image(let name)? = source, images[name] != nil {
                 await open(.image(name), path: "/")
             } else if let first = volumes.first(where: { $0.mountPoint == "/data" }) ?? volumes.first {
@@ -123,15 +132,25 @@ final class FileBrowser {
             guard let shell else { throw MirageError.process("The device is not running") }
             return shell
         case .volume(let v):
-            guard let device, let profile = model.profile(device.profileID) else { throw MirageError.notFound("No profile") }
-            guard !model.session(deviceID).state.isActive else {
-                throw MirageError.invalid("Shut the device down to open its storage images")
-            }
-            return try DeviceFiles.open(v, profile: profile)
+            throw MirageError.invalid("Offline volume \(v.name) must be opened inside its lock scope")
         case .image(let name):
             guard let image = images[name] else { throw MirageError.notFound(name) }
             return image
         }
+    }
+
+    private func withFileSystem<T: Sendable>(
+        _ operation: (GuestFileSystem) async throws -> T
+    ) async throws -> T {
+        if case .volume(let volume)? = source {
+            return try await DeviceFiles.withOfflineFileSystem(library: model.library,
+                                                               deviceID: deviceID,
+                                                               volumeName: volume.name) { fileSystem in
+                try await operation(fileSystem)
+            }
+        }
+        guard let fs else { throw MirageError.invalid("No file system is open") }
+        return try await operation(fs)
     }
 
     func select(_ source: Source) async {
@@ -143,7 +162,11 @@ final class FileBrowser {
         if remember, let current = self.source { back.append((current, self.path)) }
         do {
             if source != self.source || fs == nil {
-                fs = try fileSystem(for: source)
+                if case .volume = source {
+                    fs = nil
+                } else {
+                    fs = try fileSystem(for: source)
+                }
             }
             self.source = source
             self.path = path
@@ -159,11 +182,11 @@ final class FileBrowser {
     // MARK: Navigation
 
     func refresh() async {
-        guard let fs else { return }
+        guard source != nil else { return }
         loading = true
         defer { loading = false }
         do {
-            let list = try await fs.list(path)
+            let list = try await withFileSystem { try await $0.list(path) }
             entries = list.sorted {
                 $0.isDirectory != $1.isDirectory ? $0.isDirectory : $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
@@ -226,9 +249,8 @@ final class FileBrowser {
             await go(to: entry.path)
             return
         }
-        guard let fs else { return }
         await run("Opening \(entry.name)") { progress in
-            let data = try await fs.read(entry.path, progress: progress)
+            let data = try await self.withFileSystem { try await $0.read(entry.path, progress: progress) }
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Mirage Files/\(UUID().uuidString.prefix(8))", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let url = dir.appendingPathComponent(entry.name)
@@ -239,11 +261,12 @@ final class FileBrowser {
 
     /// Opens a romfs image file (e.g. /system/app.bin on a band) as a volume.
     func browseImage(_ entry: GuestEntry) async {
-        guard let fs else { return }
         busy = Busy(title: "Reading \(entry.name)", progress: nil)
         do {
-            let data = try await fs.read(entry.path) { [weak self] value in
+            let data = try await withFileSystem { [weak self] fs in
+                try await fs.read(entry.path) { value in
                 Task { @MainActor in self?.busy?.progress = value }
+                }
             }
             let image = try RomFSVolume(data: data)
             let name = entry.name
@@ -264,15 +287,17 @@ final class FileBrowser {
     }
 
     func upload(_ urls: [URL]) async {
-        guard let fs, canWrite else { return }
+        guard canWrite else { return }
         let target = path
         await run(urls.count == 1 ? "Copying \(urls[0].lastPathComponent)" : "Copying \(urls.count) items") { progress in
-            for url in urls {
-                #if os(macOS)
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                #endif
-                try await Self.copyIn(url, to: GuestPath.join(target, url.lastPathComponent), fs: fs, progress: progress)
+            try await self.withFileSystem { fs in
+                for url in urls {
+                    #if os(macOS)
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    #endif
+                    try await Self.copyIn(url, to: GuestPath.join(target, url.lastPathComponent), fs: fs, progress: progress)
+                }
             }
         }
     }
@@ -293,28 +318,36 @@ final class FileBrowser {
     }
 
     func download(_ entries: [GuestEntry], to folder: URL) async {
-        guard let fs else { return }
         await run(entries.count == 1 ? "Saving \(entries[0].name)" : "Saving \(entries.count) items") { progress in
-            for e in entries {
-                try await Self.copyOut(e, to: folder.appendingPathComponent(e.name), fs: fs, progress: progress)
+            try self.model.library.validateHostOutputDestination(folder)
+            try await self.withFileSystem { fs in
+                for e in entries {
+                    try await Self.copyOut(e, to: folder.appendingPathComponent(e.name),
+                                            library: self.model.library, fs: fs, progress: progress)
+                }
             }
         }
     }
 
     /// Saves one file under the name a save dialog chose.
     func save(_ entry: GuestEntry, as url: URL) async {
-        guard let fs else { return }
         await run("Saving \(entry.name)") { progress in
-            try await fs.read(entry.path, progress: progress).write(to: url)
+            try self.model.library.validateHostOutputDestination(url)
+            try await self.withFileSystem { fs in
+                try await fs.read(entry.path, progress: progress).write(to: url)
+            }
         }
     }
 
-    private nonisolated static func copyOut(_ entry: GuestEntry, to url: URL, fs: GuestFileSystem,
+    private nonisolated static func copyOut(_ entry: GuestEntry, to url: URL, library: MirageLibrary,
+                                            fs: GuestFileSystem,
                                             progress: @escaping @Sendable (Double) -> Void) async throws {
+        try library.validateHostOutputDestination(url)
         if entry.isDirectory {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             for child in try await fs.list(entry.path) {
-                try await copyOut(child, to: url.appendingPathComponent(child.name), fs: fs, progress: progress)
+                try await copyOut(child, to: url.appendingPathComponent(child.name),
+                                  library: library, fs: fs, progress: progress)
             }
         } else {
             try await fs.read(entry.path, progress: progress).write(to: url)
@@ -322,21 +355,27 @@ final class FileBrowser {
     }
 
     func createFolder(_ name: String) async {
-        guard let fs, !name.isEmpty else { return }
+        guard source != nil, !name.isEmpty else { return }
         let target = GuestPath.join(path, name)
-        await run("Creating \(name)") { _ in try await fs.createDirectory(target) }
+        await run("Creating \(name)") { _ in
+            try await self.withFileSystem { try await $0.createDirectory(target) }
+        }
     }
 
     func rename(_ entry: GuestEntry, to name: String) async {
-        guard let fs, !name.isEmpty, name != entry.name else { return }
+        guard source != nil, !name.isEmpty, name != entry.name else { return }
         let target = GuestPath.join(GuestPath.parent(entry.path), name)
-        await run("Renaming \(entry.name)") { _ in try await fs.rename(entry.path, to: target) }
+        await run("Renaming \(entry.name)") { _ in
+            try await self.withFileSystem { try await $0.rename(entry.path, to: target) }
+        }
     }
 
     func delete(_ entries: [GuestEntry]) async {
-        guard let fs else { return }
+        guard source != nil else { return }
         await run(entries.count == 1 ? "Deleting \(entries[0].name)" : "Deleting \(entries.count) items") { _ in
-            for e in entries { try await fs.remove(e.path) }
+            try await self.withFileSystem { fs in
+                for e in entries { try await fs.remove(e.path) }
+            }
         }
     }
 
@@ -347,7 +386,13 @@ final class FileBrowser {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             #endif
-            try await Task.detached { try DeviceFiles.replaceImage(volume, with: url, profile: profile) }.value
+            let library = self.model.library
+            let deviceID = self.deviceID
+            let volumeName = volume.name
+            try await Task.detached {
+                try DeviceFiles.replaceOfflineImage(library: library, deviceID: deviceID,
+                                                    volumeName: volumeName, with: url)
+            }.value
         }
         fs = nil
         await open(.volume(volume), path: "/")

@@ -224,14 +224,15 @@ private struct StorageTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
     let device: VirtualDevice
-    @State private var factory: [FactoryIdentity.Property] = []
-    @State private var factoryError: String?
-    @State private var partitions: [ImageBuilder.GPTPartition] = []
     @State private var confirmErase = false
 
     var body: some View {
-        let profile = model.profile(device.profileID)
-        let images = profile.map { DeviceStorage(library: model.library).images(of: device, profile: $0) } ?? []
+        let inspection = model.storageInspectionState(for: device.id)
+        let snapshot: DeviceStorage.StorageInspectionSnapshot? = {
+            if case .loaded(let snapshot) = inspection { return snapshot }
+            return nil
+        }()
+        let images = snapshot?.images ?? []
         let active = model.state(of: device.id).isActive
         VStack(alignment: .leading, spacing: 0) {
             if let job = model.deviceJobs[device.id] {
@@ -251,6 +252,13 @@ private struct StorageTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(.top, 10)
+            if case .loading = inspection {
+                InspectorSection { ProgressView("Inspecting storage…").padding(.vertical, 8) }
+            } else if case .unavailable(let message) = inspection {
+                InspectorSection(title: "Storage unavailable") {
+                    Text(message).font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
+                }
+            }
             InspectorSection(title: "Images") {
                 ForEach(images) { img in
                     VStack(alignment: .leading, spacing: 3) {
@@ -259,7 +267,11 @@ private struct StorageTab: View {
                             Spacer()
                             if img.exists {
                                 Text(Format.bytes(img.size)).foregroundStyle(.secondary)
-                                Button { NSWorkspace.shared.activateFileViewerSelecting([img.url]) } label: {
+                                 Button {
+                                     model.revealStorageImage(device.id, role: img.role) { url in
+                                         NSWorkspace.shared.activateFileViewerSelecting([url])
+                                     }
+                                 } label: {
                                     Image(systemName: "magnifyingglass.circle")
                                 }
                                 .buttonStyle(.borderless)
@@ -274,13 +286,13 @@ private struct StorageTab: View {
                     .padding(.vertical, 8)
                 }
             }
-            if let fwID = device.storage.contentFirmwareID {
+            if let fwID = snapshot?.device.storage.contentFirmwareID {
                 InspectorSection {
                     InfoRow(label: "Content From", value: fwID, mono: true)
-                    InfoRow(label: "Built", value: device.storage.builtAt.map(Format.relative) ?? "—")
+                    InfoRow(label: "Built", value: snapshot?.device.storage.builtAt.map(Format.relative) ?? "—")
                 }
             }
-            if !partitions.isEmpty {
+            if let partitions = snapshot?.partitions, !partitions.isEmpty {
                 InspectorSection(title: "eMMC Partitions") {
                     ForEach(partitions, id: \.name) { p in
                         HStack {
@@ -293,10 +305,10 @@ private struct StorageTab: View {
                 }
             }
             InspectorSection(title: "Factory Data (/misc/factory.prop)") {
-                if let factoryError {
+                if let factoryError = snapshot?.factoryError {
                     Text(factoryError).font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
                 }
-                ForEach(factory) { p in
+                ForEach(snapshot?.factoryProperties ?? []) { p in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(p.key).font(.caption).foregroundStyle(.secondary)
                         Text(p.value).font(.callout.monospaced()).textSelection(.enabled)
@@ -313,7 +325,9 @@ private struct StorageTab: View {
             }
             .padding(.top, 14)
         }
-        .task(id: "\(device.id)\(device.storage.builtAt?.timeIntervalSince1970 ?? 0)\(active)") { load() }
+        .task(id: "\(device.id)\(device.storage.builtAt?.timeIntervalSince1970 ?? 0)\(active)") {
+            await model.loadStorageInspection(for: device.id)
+        }
         .confirmationDialog("Erase “\(device.name)”?", isPresented: $confirmErase) {
             Button("Erase", role: .destructive) { model.eraseDevice(device.id) }
         } message: {
@@ -321,16 +335,4 @@ private struct StorageTab: View {
         }
     }
 
-    private func load() {
-        let storage = DeviceStorage(library: model.library)
-        do {
-            factory = try storage.readFactory(of: device)
-            factoryError = nil
-        } catch {
-            factory = []
-            factoryError = error.localizedDescription
-        }
-        let paths = model.library.paths(for: device)
-        partitions = (try? ImageBuilder.readGPT(paths.emmc)) ?? []
-    }
 }
