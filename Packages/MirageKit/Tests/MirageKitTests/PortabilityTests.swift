@@ -11,10 +11,17 @@ import Testing
 @Test func racetrackPanelsHaveSemicircularEnds() {
     for profile in [DeviceProfile.n66, .o66, .q66] {
         let screen = profile.screen
+        #expect(screen.isRacetrack)
         #expect(screen.shape == .roundedRect)
         #expect(screen.cornerRadius == Double(screen.width) / 2)
     }
     #expect(DeviceProfile.n67.screen.cornerRadius == 48)
+    for profile in [DeviceProfile.n67, .p67, .q63] {
+        #expect(!profile.screen.isRacetrack)
+    }
+    var panel = DeviceProfile.o66.screen
+    panel.cornerRadius -= 1
+    #expect(!panel.isRacetrack)
 }
 
 private func hex(_ bytes: some Sequence<UInt8>) -> String {

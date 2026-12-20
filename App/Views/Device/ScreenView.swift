@@ -98,6 +98,9 @@ final class ScreenNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         content.frame = bounds
+        let racetrack = profile?.screen.isRacetrack == true
+        content.cornerRadius = racetrack ? bounds.width / 2 : 0
+        content.masksToBounds = racetrack
         layer?.contentsScale = window?.backingScaleFactor ?? 2
         CATransaction.commit()
     }
