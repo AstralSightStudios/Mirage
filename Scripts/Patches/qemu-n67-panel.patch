@@ -1,0 +1,12 @@
+diff --git a/hw/arm/bes_board.c b/hw/arm/bes_board.c
+--- a/hw/arm/bes_board.c
++++ b/hw/arm/bes_board.c
+@@ -344,6 +344,8 @@
+         .product = "n67",
+         .panel_width = 336,
+         .panel_height = 480,
++        /* n67 3.1.190 full-screen DCS CASET is 12..347 (0x000c015b). */
++        .panel_x_offset = 12,
+         .lcd_te_gpio = 47,
+         /* CST9217 @0x5A on I2C3，INT GPIO 27 */
+         /* 触摸在 I2C5（0x40063000）：固件对 0x5A 的访问全部落在该总线上，INT GPIO 76 (0x4C) */
