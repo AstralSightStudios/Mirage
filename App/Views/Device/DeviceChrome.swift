@@ -30,6 +30,7 @@ private struct ScreenCenteredLayout: Layout {
 /// The device screen encased in a modern liquid glass card, with an independent
 /// vertical column of hardware buttons.
 struct DeviceChrome<Screen: View>: View {
+    @Environment(\.displayScale) private var displayScale
     let profile: DeviceProfile
     /// Points per panel pixel.
     let scale: CGFloat
@@ -61,104 +62,68 @@ struct DeviceChrome<Screen: View>: View {
 
     @ViewBuilder
     private func glassScreenCard(screenSize: CGSize, padding: CGFloat) -> some View {
-        if profile.screen.shape == .circle {
-            let cardDiameter = screenSize.width + padding * 2
-            ZStack {
-                // Outer liquid glass halo follows circle shape
-                Circle()
-                    .fill(Color(white: 0.08).opacity(0.72))
-                Circle()
-                    .fill(.ultraThinMaterial)
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .white.opacity(0.12), location: 0.0),
-                                .init(color: .white.opacity(0.02), location: 0.35),
-                                .init(color: .clear, location: 0.65),
-                                .init(color: .black.opacity(0.20), location: 1.0),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Circle()
-                    .strokeBorder(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .white.opacity(0.36), location: 0.0),
-                                .init(color: .white.opacity(0.10), location: 0.30),
-                                .init(color: .white.opacity(0.03), location: 0.70),
-                                .init(color: .white.opacity(0.22), location: 1.0),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: max(0.8, 1.0 * scale)
-                    )
-
-                // Screen view inside
-                screen()
-                    .frame(width: screenSize.width, height: screenSize.height)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: max(0.5, 0.8 * scale)))
-                    .shadow(color: .black.opacity(0.50), radius: 6 * scale, y: 2 * scale)
-            }
-            .frame(width: cardDiameter, height: cardDiameter)
-            .shadow(color: .black.opacity(0.35), radius: max(8, 16 * scale), x: 0, y: max(4, 8 * scale))
-            .shadow(color: .black.opacity(0.12), radius: max(2, 4 * scale), x: 0, y: max(1, 2 * scale))
+        if profile.screen.isRacetrack {
+            // A 212 px screen at 55% zoom can round to 117 pt. Build both
+            // caps from their final bounds so the bezel stays concentric.
+            let size = CGSize(width: (screenSize.width * displayScale).rounded() / displayScale,
+                              height: (screenSize.height * displayScale).rounded() / displayScale)
+            let capsule = Capsule(style: .circular)
+            panel(size, padding: padding, cardShape: capsule, screenShape: capsule)
+        } else if profile.screen.shape == .circle {
+            panel(screenSize, padding: padding, cardShape: Circle(), screenShape: Circle())
         } else {
-            // Concentric superellipse follows device corner radius + padding
-            let cardRadius = (profile.screen.cornerRadius * scale) + padding
-            let cardShape = Superellipse(cornerRadius: cardRadius)
-            let cardWidth = screenSize.width + padding * 2
-            let cardHeight = screenSize.height + padding * 2
-
-            ZStack {
-                cardShape
-                    .fill(Color(white: 0.08).opacity(0.72))
-                cardShape
-                    .fill(.ultraThinMaterial)
-                cardShape
-                    .fill(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .white.opacity(0.12), location: 0.0),
-                                .init(color: .white.opacity(0.02), location: 0.35),
-                                .init(color: .clear, location: 0.65),
-                                .init(color: .black.opacity(0.20), location: 1.0),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                cardShape
-                    .strokeBorder(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .white.opacity(0.36), location: 0.0),
-                                .init(color: .white.opacity(0.10), location: 0.30),
-                                .init(color: .white.opacity(0.03), location: 0.70),
-                                .init(color: .white.opacity(0.22), location: 1.0),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: max(0.8, 1.0 * scale)
-                    )
-
-                let r = profile.screen.cornerRadius * scale
-                let screenShape = Superellipse(cornerRadius: r)
-                screen()
-                    .frame(width: screenSize.width, height: screenSize.height)
-                    .clipShape(screenShape)
-                    .overlay(screenShape.stroke(Color.white.opacity(0.14), lineWidth: max(0.5, 0.8 * scale)))
-                    .shadow(color: .black.opacity(0.50), radius: 6 * scale, y: 2 * scale)
-            }
-            .frame(width: cardWidth, height: cardHeight)
-            .shadow(color: .black.opacity(0.35), radius: max(8, 16 * scale), x: 0, y: max(4, 8 * scale))
-            .shadow(color: .black.opacity(0.12), radius: max(2, 4 * scale), x: 0, y: max(1, 2 * scale))
+            let radius = profile.screen.cornerRadius * scale
+            panel(screenSize, padding: padding, cardShape: Superellipse(cornerRadius: radius + padding),
+                  screenShape: Superellipse(cornerRadius: radius))
         }
+    }
+
+    private func panel<S: InsettableShape>(_ screenSize: CGSize, padding: CGFloat,
+                                          cardShape: S, screenShape: S) -> some View {
+        let cardWidth = screenSize.width + padding * 2
+        let cardHeight = profile.screen.shape == .circle ? cardWidth : screenSize.height + padding * 2
+        return ZStack {
+            cardShape
+                .fill(Color(white: 0.08).opacity(0.72))
+            cardShape
+                .fill(.ultraThinMaterial)
+            cardShape
+                .fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white.opacity(0.12), location: 0.0),
+                            .init(color: .white.opacity(0.02), location: 0.35),
+                            .init(color: .clear, location: 0.65),
+                            .init(color: .black.opacity(0.20), location: 1.0),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            cardShape
+                .strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white.opacity(0.36), location: 0.0),
+                            .init(color: .white.opacity(0.10), location: 0.30),
+                            .init(color: .white.opacity(0.03), location: 0.70),
+                            .init(color: .white.opacity(0.22), location: 1.0),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: max(0.8, 1.0 * scale)
+                )
+
+            screen()
+                .frame(width: screenSize.width, height: screenSize.height)
+                .clipShape(screenShape)
+                .overlay(screenShape.stroke(Color.white.opacity(0.14), lineWidth: max(0.5, 0.8 * scale)))
+                .shadow(color: .black.opacity(0.50), radius: 6 * scale, y: 2 * scale)
+        }
+        .frame(width: cardWidth, height: cardHeight)
+        .shadow(color: .black.opacity(0.35), radius: max(8, 16 * scale), x: 0, y: max(4, 8 * scale))
+        .shadow(color: .black.opacity(0.12), radius: max(2, 4 * scale), x: 0, y: max(1, 2 * scale))
     }
 }
 
@@ -331,6 +296,11 @@ struct DeviceGlyph: View {
                             .fill(Color.black)
                             .overlay(Circle().strokeBorder(stroke, lineWidth: 1))
                             .frame(width: width, height: height)
+                    } else if screen.isRacetrack {
+                        let capsule = Capsule(style: .circular)
+                        capsule.fill(Color.black)
+                            .overlay(capsule.strokeBorder(stroke, lineWidth: 1))
+                            .frame(width: width, height: height)
                     } else {
                         let radius = CGFloat(screen.cornerRadius) * scale
                         Superellipse(cornerRadius: radius)
@@ -396,12 +366,6 @@ struct Superellipse: InsettableShape, Sendable {
 
         if effectiveR <= 0.001 {
             return Path(drawRect)
-        }
-
-        // At half the short side the two corners form a semicircle.
-        // Use the same circular caps for the panel, its bezel and the glyph.
-        if effectiveR >= min(w, h) / 2 - 0.001 {
-            return Capsule(style: .circular).path(in: drawRect)
         }
 
         let n = exponent

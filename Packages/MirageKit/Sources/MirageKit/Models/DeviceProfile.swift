@@ -40,6 +40,11 @@ public struct DeviceProfile: Codable, Identifiable, Hashable, Sendable {
         /// Corner radius in panel pixels for `.roundedRect`.
         public var cornerRadius: Double
 
+        /// Use panel pixels to identify semicircular ends, independent of zoom.
+        public var isRacetrack: Bool {
+            shape == .roundedRect && height > width && width > 0 && 2 * cornerRadius >= Double(width)
+        }
+
         public enum Shape: String, Codable, Sendable, CaseIterable {
             case roundedRect, circle
         }
