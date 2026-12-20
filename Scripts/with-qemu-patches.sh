@@ -16,7 +16,7 @@ restore_sources() {
 }
 trap restore_sources EXIT
 trap 'exit 1' HUP INT TERM
-for name in qemu-n67-panel.patch; do
+for name in qemu-n67-panel.patch qemu-hynitron-wake.patch; do
     if git -C "$src" apply --reverse --check "$patch_dir/$name" 2>/dev/null; then
         continue
     fi
