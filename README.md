@@ -71,6 +71,13 @@ macOS/Linux 构建。运行需安装 Windows App Runtime 1.5；Win10 实机验�
 
 ---
 
+### Mirage-Windows-WPF
+
+为Mirage Windows WPF 维护独立分支,针对windows环境的qemu与UI进行了单独适配.
+
+[Mirage-Windows-WPF](https://github.com/SXM081115/Mirage-Windows-WPF)
+
+
 ## 使用 AstroBox 连接
 
 启动设备后，在设备界面或工作区卡片点击「使用 AstroBox 连接」。需要安装支持此连接入口的 AstroBox 版本。
