@@ -73,7 +73,7 @@ macOS/Linux 构建。运行需安装 Windows App Runtime 1.5；Win10 实机验�
 
 ### Mirage-Windows-WPF
 
-为Mirage Windows WPF 维护独立分支,针对windows环境的qemu与UI进行了单独适配.
+为Mirage Windows WPF 维护独立分支,针对 Windows 环境的 Qemu 与UI进行了单独适配.
 
 [Mirage-Windows-WPF](https://github.com/SXM081115/Mirage-Windows-WPF)
 
