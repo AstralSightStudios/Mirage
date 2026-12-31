@@ -1,13 +1,15 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
-
-@_silgen_name("flock")
-private func mirageFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
 #elseif canImport(Glibc)
 import Glibc
 #elseif os(Windows)
 import WinSDK
+#endif
+
+#if canImport(Darwin) || canImport(Glibc)
+@_silgen_name("flock")
+private func mirageFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
 #endif
 
 #if canImport(Darwin) || canImport(Glibc) || os(Windows)
@@ -379,7 +381,7 @@ private final class StableLaunchFileLock {
                   openedFile.st_mode & mode_t(0o022) == 0 else {
                 throw MirageError.io("Launch lock must be a private, user-owned regular file")
             }
-            guard Glibc.flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            guard mirageFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
                 throw Self.posixError("acquire launch lock")
             }
             guard lstat(lockPath, &namedFile) == 0,
