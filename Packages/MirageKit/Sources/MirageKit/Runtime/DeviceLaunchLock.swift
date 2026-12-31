@@ -4,6 +4,18 @@ import Darwin
 
 @_silgen_name("flock")
 private func mirageFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
+#elseif os(Windows)
+import WinSDK
+#endif
+
+#if canImport(Darwin) || os(Windows)
+private func lockPathKey(_ path: String) -> String {
+    #if os(Windows)
+    path.lowercased()
+    #else
+    path
+    #endif
+}
 
 /// A process-shared, non-blocking lock for one library device's lifecycle and
 /// backing-image operations. The lock file is permanent: removing or replacing
@@ -11,11 +23,13 @@ private func mirageFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
 public final class DeviceLaunchLock: @unchecked Sendable {
     private let fileLock: StableLaunchFileLock
     private let libraryPath: String
-    private let deviceID: UUID
+    private let deviceID: Foundation.UUID
 
+    #if canImport(Darwin)
     var fileDescriptor: Int32 { fileLock.fileDescriptor }
+    #endif
 
-    private init(fileLock: StableLaunchFileLock, libraryPath: String, deviceID: UUID) {
+    private init(fileLock: StableLaunchFileLock, libraryPath: String, deviceID: Foundation.UUID) {
         self.fileLock = fileLock
         self.libraryPath = libraryPath
         self.deviceID = deviceID
@@ -32,8 +46,8 @@ public final class DeviceLaunchLock: @unchecked Sendable {
     /// in reverse order if any non-blocking acquisition fails.
     public static func acquireOrdered(for paths: [DevicePaths]) throws -> [DeviceLaunchLock] {
         let locations = try paths.map(lockLocation(for:))
-        let ordered = locations.sorted { $0.lockPath < $1.lockPath }
-        guard Set(ordered.map(\.lockPath)).count == ordered.count else {
+        let ordered = locations.sorted { lockPathKey($0.lockPath) < lockPathKey($1.lockPath) }
+        guard Set(ordered.map { lockPathKey($0.lockPath) }).count == ordered.count else {
             throw MirageError.invalid("Duplicate device launch lock path")
         }
         var acquired: [DeviceLaunchLock] = []
@@ -55,18 +69,20 @@ public final class DeviceLaunchLock: @unchecked Sendable {
 
     func assertHeld(for paths: DevicePaths) throws {
         let location = try Self.lockLocation(for: paths)
-        guard location.libraryPath == libraryPath, location.deviceID == deviceID,
-              location.lockPath == fileLock.path else {
+        guard lockPathKey(location.libraryPath) == lockPathKey(libraryPath),
+              location.deviceID == deviceID,
+              lockPathKey(location.lockPath) == lockPathKey(fileLock.path) else {
             throw MirageError.invalid("Device launch lock belongs to a different library or device")
         }
         try fileLock.assertHeld()
     }
 
-    func assertHeld(library: MirageLibrary, deviceID: UUID) throws {
+    func assertHeld(library: MirageLibrary, deviceID: Foundation.UUID) throws {
         let root = try Self.canonicalDirectory(library.devicesDirectory)
-        guard root.deletingLastPathComponent().path == libraryPath,
+        let expectedPath = root.appendingPathComponent(".\(deviceID.uuidString).launch.lock").path
+        guard lockPathKey(root.deletingLastPathComponent().path) == lockPathKey(libraryPath),
               deviceID == self.deviceID,
-              fileLock.path == root.appendingPathComponent(".\(deviceID.uuidString).launch.lock").path else {
+              lockPathKey(fileLock.path) == lockPathKey(expectedPath) else {
             throw MirageError.invalid("Device launch lock belongs to a different library or device")
         }
         try fileLock.assertHeld()
@@ -79,12 +95,12 @@ public final class DeviceLaunchLock: @unchecked Sendable {
         let fileName: String
         let lockPath: String
         let libraryPath: String
-        let deviceID: UUID
+        let deviceID: Foundation.UUID
     }
 
     private static func lockLocation(for paths: DevicePaths) throws -> Location {
         let canonicalDevice = paths.root.standardizedFileURL.resolvingSymlinksInPath()
-        guard let id = UUID(uuidString: canonicalDevice.lastPathComponent),
+        guard let id = Foundation.UUID(uuidString: canonicalDevice.lastPathComponent),
               canonicalDevice.deletingLastPathComponent().lastPathComponent == "Devices" else {
             throw MirageError.invalid("Device path is not inside a library Devices directory")
         }
@@ -98,7 +114,7 @@ public final class DeviceLaunchLock: @unchecked Sendable {
 
     private static func canonicalDirectory(_ url: URL) throws -> URL {
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard canonical.isFileURL, canonical.path.hasPrefix("/") else {
+        guard canonical.isFileURL, isAbsoluteHostPath(canonical.path) else {
             throw MirageError.invalid("Launch lock directory is not an absolute file URL")
         }
         return canonical
@@ -130,16 +146,17 @@ public final class ProfileLaunchLock: @unchecked Sendable {
         let locations = try requests.map { try lockLocation(library: $0.0, profileID: $0.1) }
         var unique: [String: Location] = [:]
         for location in locations {
-            if let existing = unique[location.lockPath] {
-                guard existing.libraryPath == location.libraryPath,
+            let key = lockPathKey(location.lockPath)
+            if let existing = unique[key] {
+                guard lockPathKey(existing.libraryPath) == lockPathKey(location.libraryPath),
                       existing.profileID == location.profileID else {
                     throw MirageError.invalid("Conflicting requests share a profile launch lock path")
                 }
             } else {
-                unique[location.lockPath] = location
+                unique[key] = location
             }
         }
-        let ordered = unique.values.sorted { $0.lockPath < $1.lockPath }
+        let ordered = unique.values.sorted { lockPathKey($0.lockPath) < lockPathKey($1.lockPath) }
         var acquired: [ProfileLaunchLock] = []
         do {
             for location in ordered {
@@ -159,8 +176,9 @@ public final class ProfileLaunchLock: @unchecked Sendable {
 
     func assertHeld(library: MirageLibrary, profileID: String) throws {
         let location = try Self.lockLocation(library: library, profileID: profileID)
-        guard location.libraryPath == libraryPath, profileID == self.profileID,
-              location.lockPath == fileLock.path else {
+        guard lockPathKey(location.libraryPath) == lockPathKey(libraryPath),
+              profileID == self.profileID,
+              lockPathKey(location.lockPath) == lockPathKey(fileLock.path) else {
             throw MirageError.invalid("Profile launch lock belongs to a different library or profile")
         }
         try fileLock.assertHeld()
@@ -192,6 +210,7 @@ public final class ProfileLaunchLock: @unchecked Sendable {
     }
 }
 
+#if canImport(Darwin)
 /// Owns the open directory and lock descriptors. All path checks are made
 /// relative to the opened directory, then revalidated against its pathname.
 private final class StableLaunchFileLock {
@@ -327,8 +346,84 @@ private final class StableLaunchFileLock {
         MirageError.io("\(operation): \(String(cString: strerror(errno)))")
     }
 }
+#elseif os(Windows)
+private final class StableLaunchFileLock {
+    private let stateLock = NSLock()
+    private let handle: HANDLE
+    let path: String
+    private var released = false
+
+    init(directory: URL, fileName: String) throws {
+        let canonical = try Self.validateDirectory(directory)
+        guard !fileName.isEmpty, !fileName.contains("/"), !fileName.contains("\\"),
+              fileName != ".", fileName != ".." else {
+            throw MirageError.invalid("Launch lock filename must be a single path component")
+        }
+        let lockURL = canonical.appendingPathComponent(fileName)
+        let nativePath = windowsFilePath(lockURL)
+        let opened = nativePath.withCString(encodedAs: UTF16.self) { wpath in
+            CreateFileW(wpath,
+                        DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                        nil,
+                        DWORD(OPEN_ALWAYS),
+                        DWORD(FILE_ATTRIBUTE_NORMAL),
+                        nil)
+        }
+        guard let handle = opened, handle != INVALID_HANDLE_VALUE else {
+            throw MirageError.io("Cannot open launch lock file (Win32 error \(GetLastError()))")
+        }
+        var overlapped = OVERLAPPED()
+        let locked = LockFileEx(handle,
+                                DWORD(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY),
+                                0, 1, 0, &overlapped)
+        guard locked else {
+            let err = GetLastError()
+            CloseHandle(handle)
+            throw MirageError.io("Cannot acquire launch lock (Win32 error \(err))")
+        }
+        self.handle = handle
+        self.path = lockURL.path
+    }
+
+    fileprivate static func validateDirectory(_ directory: URL) throws -> URL {
+        let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonical.isFileURL, isAbsoluteHostPath(canonical.path) else {
+            throw MirageError.invalid("Launch lock directory must be an absolute file URL")
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: canonical.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            try FileManager.default.createDirectory(at: canonical, withIntermediateDirectories: true)
+            return canonical
+        }
+        return canonical
+    }
+
+    func assertHeld() throws {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !released else { throw MirageError.invalid("Launch lock token has been released") }
+    }
+
+    func release() {
+        stateLock.lock()
+        guard !released else {
+            stateLock.unlock()
+            return
+        }
+        released = true
+        var overlapped = OVERLAPPED()
+        _ = UnlockFileEx(handle, 0, 1, 0, &overlapped)
+        CloseHandle(handle)
+        stateLock.unlock()
+    }
+
+    deinit { release() }
+}
+#endif
 #else
-/// Windows does not provide Darwin flock semantics. Keep the type available
+/// Non-Darwin/Windows platforms do not provide flock semantics yet. Keep the type available
 /// to shared callers, but fail closed rather than silently running unlocked.
 public final class DeviceLaunchLock: @unchecked Sendable {
     public static func acquire(for paths: DevicePaths) throws -> DeviceLaunchLock {
@@ -341,7 +436,7 @@ public final class DeviceLaunchLock: @unchecked Sendable {
     func assertHeld(for paths: DevicePaths) throws {
         throw MirageError.invalid("Cross-process device locks are unavailable on this platform")
     }
-    func assertHeld(library: MirageLibrary, deviceID: UUID) throws {
+    func assertHeld(library: MirageLibrary, deviceID: Foundation.UUID) throws {
         throw MirageError.invalid("Cross-process device locks are unavailable on this platform")
     }
 }

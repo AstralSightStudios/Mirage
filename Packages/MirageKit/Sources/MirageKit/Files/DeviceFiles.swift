@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// A file system of a shut-down device: a partition of one of its storage
@@ -183,13 +185,14 @@ public enum DeviceFiles {
         guard let volume = volumes.first(where: { $0.name == volumeName || $0.mountPoint == volumeName }) else {
             throw MirageError.notFound("Offline volume \(volumeName) no longer exists")
         }
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Windows)
         let role = try imageRole(for: volume, paths: library.paths(for: context.device))
         try ManagedImageTransaction.update(
             library: library, device: context.device, role: role,
             whileHoldingDevice: context.deviceLock, whileHoldingProfile: context.profileLock
         ) { descriptor in
             let image = try duplicateImageHandle(descriptor)
+            defer { try? image.close() }
             try validate(volume, profile: context.profile, image: image)
             try replaceImage(volume, with: source, profile: context.profile, image: image)
         }
@@ -205,7 +208,7 @@ public enum DeviceFiles {
         if let emmc = profile.storage.emmc, let image = try openManagedImage(paths.emmc) {
             defer { try? image.close() }
             let size = try imageSize(image)
-            let parts = try ImageBuilder.readGPT(from: image.fileDescriptor, imageSize: size,
+            let parts = try ImageBuilder.readGPT(from: image, imageSize: size,
                                                  name: paths.emmc.lastPathComponent)
             let mounts = ["data": "/data", "nv": "/nv", "userlog": "/log", "app": "/resource/app",
                           "health": "/resource/health", "misc": "/resource/misc", "system": "/resource/system",
@@ -213,7 +216,7 @@ public enum DeviceFiles {
                           "watchface": "/watchface", "cp_image": "/cp_image", "audio_image": "/audio_image"]
             for part in parts {
                 let blank = emmc.blank.contains { $0.name == part.name }
-                let signature = try readImage(image.fileDescriptor, offset: UInt64(part.offset) + (blank ? 3 : 0),
+                let signature = try readImage(image, offset: UInt64(part.offset) + (blank ? 3 : 0),
                                               count: blank ? 8 : 8)
                 let format: DeviceVolume.Format
                 if blank {
@@ -237,7 +240,7 @@ public enum DeviceFiles {
                                         image: paths.nand, offset: 0, nandPages: 0..<system))
             } else if nand.resourcePages > 0 {
                 let pages = nand.resourceFirstPage..<(nand.resourceFirstPage + nand.resourcePages)
-                let resource = try readNAND(image.fileDescriptor, spec: nand, pages: pages)
+                let resource = try readNAND(image, spec: nand, pages: pages)
                 guard RomFSVolume.isRomFS(resource) else {
                     throw MirageError.invalid("NAND resource partition is not a romfs image")
                 }
@@ -271,7 +274,7 @@ public enum DeviceFiles {
                                    writable: volume.writable)
         case .romfs:
             if let pages = volume.nandPages, let nand = profile.storage.nand {
-                let data = try readNAND(image.fileDescriptor, spec: nand, pages: pages)
+                let data = try readNAND(image, spec: nand, pages: pages)
                 try image.close()
                 return try RomFSVolume(data: data)
             }
@@ -327,13 +330,14 @@ public enum DeviceFiles {
         mutation: OfflineGuestFileSystem.Mutation,
         afterMutation: (Int32) throws -> Void
     ) async throws -> GuestFileSystem {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Windows)
         let role = try imageRole(for: volume, paths: library.paths(for: device))
         try await ManagedImageTransaction.updateResultAsync(
             library: library, device: device, role: role,
             whileHoldingDevice: deviceLock, whileHoldingProfile: profileLock
         ) { descriptor in
             let stagedImage = try duplicateImageHandle(descriptor)
+            defer { try? stagedImage.close() }
             try validate(volume, profile: profile, image: stagedImage)
             let stagedFileSystem = try open(volume, profile: profile, image: stagedImage)
             try await mutation(stagedFileSystem)
@@ -366,12 +370,16 @@ public enum DeviceFiles {
         return role
     }
 
-    #if canImport(Darwin)
+    #if canImport(Darwin) || os(Windows)
     private static func duplicateImageHandle(_ descriptor: Int32) throws -> FileHandle {
+        #if os(Windows)
+        let duplicate = try MirageFileIO.duplicate(descriptor)
+        #else
         let duplicate = Darwin.dup(descriptor)
         guard duplicate >= 0 else {
             throw MirageError.io("Cannot duplicate managed image descriptor: \(String(cString: strerror(errno)))")
         }
+        #endif
         return FileHandle(fileDescriptor: duplicate, closeOnDealloc: true)
     }
     #endif
@@ -391,7 +399,7 @@ public enum DeviceFiles {
                 throw MirageError.invalid("Offline NAND volume no longer matches the profile")
             }
             if volume.format == .romfs {
-                let data = try readNAND(image.fileDescriptor, spec: nand, pages: pages)
+                let data = try readNAND(image, spec: nand, pages: pages)
                 guard RomFSVolume.isRomFS(data) else { throw MirageError.invalid("NAND resource is no longer romfs") }
             }
         }
@@ -399,12 +407,12 @@ public enum DeviceFiles {
 
     private static func validateEMMCVolume(_ volume: DeviceVolume, image: FileHandle,
                                            imageSize: Int64) throws {
-            let parts = try ImageBuilder.readGPT(from: image.fileDescriptor, imageSize: imageSize,
+            let parts = try ImageBuilder.readGPT(from: image, imageSize: imageSize,
                                                  name: volume.image.lastPathComponent)
             guard parts.contains(where: { $0.name == volume.name && $0.offset == volume.offset && $0.size == volume.size }) else {
                 throw MirageError.invalid("Offline volume changed while it was being resolved")
             }
-            let signature = try readImage(image.fileDescriptor,
+            let signature = try readImage(image,
                                           offset: volume.offset + (volume.format == .exfat ? 3 : 0), count: 8)
             let matches = volume.format == .exfat
                 ? signature == Data("EXFAT   ".utf8)
@@ -415,10 +423,6 @@ public enum DeviceFiles {
     private static func openManagedImage(_ url: URL, writable: Bool = false) throws -> FileHandle? {
         #if canImport(Darwin)
         let descriptor = Darwin.open(url.path, (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC)
-        #else
-        throw MirageError.invalid("Managed image access is unavailable on this platform")
-        #endif
-        #if canImport(Darwin)
         if descriptor < 0 {
             if errno == ENOENT {
                 var named = stat()
@@ -435,40 +439,54 @@ public enum DeviceFiles {
             throw MirageError.io("Managed image path changed or is not a regular file")
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        #elseif os(Windows)
+        if writable {
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let fd = try MirageFileIO.openReadWrite(url, createNew: false)
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        } else {
+            guard let fd = try MirageFileIO.openReadOnly(url) else { return nil }
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+        #else
+        throw MirageError.invalid("Managed image access is unavailable on this platform")
         #endif
     }
 
     private static func imageSize(_ handle: FileHandle) throws -> Int64 {
+        #if os(Windows)
+        let saved = try handle.offset()
+        defer { try? handle.seek(toOffset: saved) }
+        return Int64(try handle.seekToEnd())
+        #else
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= 0 else {
             throw MirageError.io("Cannot read managed image size")
         }
         return Int64(info.st_size)
+        #endif
     }
 
-    private static func readImage(_ descriptor: Int32, offset: UInt64, count: Int) throws -> Data {
+    private static func readImage(_ handle: FileHandle, offset: UInt64, count: Int) throws -> Data {
         guard offset <= UInt64(Int64.max), count >= 0 else { throw MirageError.io("Invalid image read range") }
-        var data = Data(count: count)
-        let readCount = data.withUnsafeMutableBytes { buffer -> Int in
-            guard let base = buffer.baseAddress else { return count == 0 ? 0 : -1 }
-            var done = 0
-            while done < count {
-                let n = pread(descriptor, base.advanced(by: done), count - done,
-                              off_t(offset + UInt64(done)))
-                guard n > 0 else { return -1 }
-                done += n
-            }
-            return done
+        #if os(Windows)
+        let saved = try handle.offset()
+        defer { try? handle.seek(toOffset: saved) }
+        try handle.seek(toOffset: offset)
+        guard let data = try handle.read(upToCount: count), data.count == count else {
+            throw MirageError.io("Cannot read managed image")
         }
-        guard readCount == count else { throw MirageError.io("Cannot read managed image") }
         return data
+        #else
+        return try MirageFileIO.readAll(handle.fileDescriptor, offset: Int64(offset), count: count)
+        #endif
     }
 
-    private static func readNAND(_ descriptor: Int32, spec: NANDSpec, pages: Range<Int>) throws -> Data {
+    private static func readNAND(_ handle: FileHandle, spec: NANDSpec, pages: Range<Int>) throws -> Data {
         let stride = spec.pageSize + spec.oobSize
         var output = Data(capacity: pages.count * spec.pageSize)
         for page in pages {
-            let raw = try readImage(descriptor, offset: UInt64(page * stride), count: stride)
+            let raw = try readImage(handle, offset: UInt64(page * stride), count: stride)
             output.append(raw.prefix(spec.pageSize))
             if output.count >= 16, RomFSVolume.isRomFS(output) {
                 let size = Int(output.be32(8))
@@ -484,6 +502,6 @@ public enum DeviceFiles {
     private static func readNAND(_ url: URL, spec: NANDSpec, pages: Range<Int>) throws -> Data {
         let handle = try openImageFileHandle(url, writable: false)
         defer { try? handle.close() }
-        return try readNAND(handle.fileDescriptor, spec: spec, pages: pages)
+        return try readNAND(handle, spec: spec, pages: pages)
     }
 }

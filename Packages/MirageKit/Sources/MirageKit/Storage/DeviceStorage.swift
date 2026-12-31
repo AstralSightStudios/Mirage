@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// Builds and maintains a device's storage images.
@@ -180,35 +182,20 @@ public struct DeviceStorage: Sendable {
             throw MirageError.invalid("Storage verification image lengths do not match the profile")
         }
 
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Windows)
         var descriptors: [Int32] = []
-        defer { descriptors.forEach { Darwin.close($0) } }
+        defer { descriptors.forEach { Self.closeVerifiedReadOnly($0) } }
         var present: [ImageFile.Role: (Int32, Int64)] = [:]
         for (role, url) in allImagePaths {
             if !requiredRoles.contains(role) {
-                var stale = stat()
-                if lstat(url.path, &stale) == 0 || errno != ENOENT {
-                    throw MirageError.invalid("Unexpected image exists for disabled storage role \(role.rawValue)")
-                }
+                try Self.requireDisabledImageMissing(at: url, role: role)
                 continue
             }
-
-            let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if descriptor < 0 {
-                if errno == ENOENT { continue }
-                throw MirageError.io("Cannot safely open \(role.title): \(String(cString: strerror(errno)))")
+            guard let opened = try Self.openVerifiedReadOnly(at: url, title: role.title, operation: "open") else {
+                continue
             }
-            descriptors.append(descriptor)
-            var opened = stat()
-            var named = stat()
-            guard fstat(descriptor, &opened) == 0,
-                  lstat(url.path, &named) == 0,
-                  opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
-                  (opened.st_mode & S_IFMT) == S_IFREG,
-                  opened.st_size >= 0 else {
-                throw MirageError.io("Storage image path changed or is not a regular file")
-            }
-            present[role] = (descriptor, Int64(opened.st_size))
+            descriptors.append(opened.descriptor)
+            present[role] = (opened.descriptor, opened.size)
         }
 
         if present.isEmpty {
@@ -251,7 +238,7 @@ public struct DeviceStorage: Sendable {
         try RuntimeOwnerGate.requireInactive(library: library, device: context.device,
                                              whileHolding: context.deviceLock)
 
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Windows)
         let paths = library.paths(for: context.device)
         let configured = roles(in: context.profile).map { role -> (ImageFile.Role, URL) in
             let url: URL
@@ -265,30 +252,15 @@ public struct DeviceStorage: Sendable {
         }
 
         var descriptors: [ImageFile.Role: Int32] = [:]
-        defer { descriptors.values.forEach { Darwin.close($0) } }
+        defer { descriptors.values.forEach { Self.closeVerifiedReadOnly($0) } }
         var summaries: [StorageImageSummary] = []
         for (role, url) in configured {
-            let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if descriptor < 0 {
-                if errno == ENOENT {
-                    summaries.append(.init(role: role, exists: false, size: 0, allocated: 0))
-                    continue
-                }
-                throw MirageError.io("Cannot safely inspect \(role.title): \(String(cString: strerror(errno)))")
+            guard let opened = try Self.openVerifiedReadOnly(at: url, title: role.title, operation: "inspect") else {
+                summaries.append(.init(role: role, exists: false, size: 0, allocated: 0))
+                continue
             }
-            var opened = stat()
-            var named = stat()
-            guard fstat(descriptor, &opened) == 0,
-                  lstat(url.path, &named) == 0,
-                  opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
-                  (opened.st_mode & S_IFMT) == S_IFREG,
-                  opened.st_size >= 0 else {
-                Darwin.close(descriptor)
-                throw MirageError.io("Storage image path changed or is not a regular file")
-            }
-            descriptors[role] = descriptor
-            summaries.append(.init(role: role, exists: true, size: Int64(opened.st_size),
-                                    allocated: Int64(opened.st_blocks) * 512))
+            descriptors[role] = opened.descriptor
+            summaries.append(.init(role: role, exists: true, size: opened.size, allocated: opened.allocated))
         }
 
         var factoryProperties: [FactoryIdentity.Property] = []
@@ -339,6 +311,61 @@ public struct DeviceStorage: Sendable {
         #endif
     }
 
+    #if canImport(Darwin) || os(Windows)
+    private static func requireDisabledImageMissing(at url: URL, role: ImageFile.Role) throws {
+        #if canImport(Darwin)
+        var stale = stat()
+        if lstat(url.path, &stale) == 0 || errno != ENOENT {
+            throw MirageError.invalid("Unexpected image exists for disabled storage role \(role.rawValue)")
+        }
+        #else
+        if FileManager.default.fileExists(atPath: url.path) {
+            throw MirageError.invalid("Unexpected image exists for disabled storage role \(role.rawValue)")
+        }
+        #endif
+    }
+
+    private static func openVerifiedReadOnly(
+        at url: URL, title: String, operation: String
+    ) throws -> (descriptor: Int32, size: Int64, allocated: Int64)? {
+        #if canImport(Darwin)
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor < 0 {
+            if errno == ENOENT { return nil }
+            throw MirageError.io("Cannot safely \(operation) \(title): \(String(cString: strerror(errno)))")
+        }
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0,
+              lstat(url.path, &named) == 0,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
+              (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_size >= 0 else {
+            Darwin.close(descriptor)
+            throw MirageError.io("Storage image path changed or is not a regular file")
+        }
+        return (descriptor, Int64(opened.st_size), Int64(opened.st_blocks) * 512)
+        #else
+        guard let fd = try MirageFileIO.openReadOnly(url) else { return nil }
+        do {
+            let size = try MirageFileIO.size(of: fd)
+            return (fd, size, size)
+        } catch {
+            MirageFileIO.close(fd)
+            throw error
+        }
+        #endif
+    }
+
+    private static func closeVerifiedReadOnly(_ descriptor: Int32) {
+        #if canImport(Darwin)
+        Darwin.close(descriptor)
+        #else
+        MirageFileIO.close(descriptor)
+        #endif
+    }
+    #endif
+
     /// Runs an explicit Finder-reveal action while the device/profile locks
     /// are held, after opening and validating the managed image. The URL is
     /// never returned outside this lock scope.
@@ -356,19 +383,11 @@ public struct DeviceStorage: Sendable {
         case .nand: url = paths.nand
         case .emmc: url = paths.emmc
         }
-        #if canImport(Darwin)
-        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else {
+        #if canImport(Darwin) || os(Windows)
+        guard let opened = try Self.openVerifiedReadOnly(at: url, title: role.title, operation: "open") else {
             throw MirageError.notFound("\(role.title) image is missing or cannot be opened safely")
         }
-        defer { Darwin.close(descriptor) }
-        var opened = stat()
-        var named = stat()
-        guard fstat(descriptor, &opened) == 0, lstat(url.path, &named) == 0,
-              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
-              (opened.st_mode & S_IFMT) == S_IFREG else {
-            throw MirageError.io("\(role.title) image path changed or is not a regular file")
-        }
+        defer { Self.closeVerifiedReadOnly(opened.descriptor) }
         return try body(url)
         #else
         throw MirageError.invalid("Safe managed-image access is unavailable on this platform")
@@ -787,9 +806,13 @@ public struct DeviceStorage: Sendable {
         }) else { throw MirageError.invalid("Destination lock token is missing") }
         try RuntimeOwnerGate.requireInactive(library: library, device: copy,
                                              whileHolding: destinationLock)
+        #if os(Windows)
+        try FileManager.default.createDirectory(at: dst.root, withIntermediateDirectories: false)
+        #else
         guard mkdir(dst.root.path, mode_t(0o700)) == 0 else {
             throw MirageError.io("Cannot exclusively create the duplicate device directory: \(String(cString: strerror(errno)))")
         }
+        #endif
         let props = ImageBuilder.factoryProperties(identity: copy.identity, binding: copy.binding)
         let factoryRole: ImageFile.Role = profile.storage.factory.flash == .mainNOR ? .mainNOR : .sensorNOR
         for image in images(of: source, profile: profile) where image.exists {

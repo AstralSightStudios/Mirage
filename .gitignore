@@ -23,3 +23,6 @@ mirageenv/
 # Local Q64GL runtime and build output
 q64gl-runtime/
 .build-q64*/
+
+# Packaged release artifacts
+dist/

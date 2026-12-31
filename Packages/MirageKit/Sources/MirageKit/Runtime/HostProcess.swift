@@ -126,6 +126,8 @@ public enum HostProcess {
                                              workingDirectory: workingDirectory))
         }
         return snapshots
+        #elseif os(Windows)
+        return []
         #else
         throw MirageError.invalid("Process snapshots are unavailable on this platform")
         #endif

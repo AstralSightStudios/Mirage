@@ -204,16 +204,6 @@ private final class LocalEndpointServer: @unchecked Sendable {
     }
 }
 
-private struct FixtureSocketError: Error, CustomStringConvertible {
-    let description: String
-    init(_ description: String) { self.description = description }
-}
-
-private func acceptsRuntimeRecordJSON(_ object: [String: Any]) -> Bool {
-    guard let data = try? JSONSerialization.data(withJSONObject: object) else { return false }
-    return (try? MirageLibrary.decoder.decode(RuntimeRecord.self, from: data)) != nil
-}
-
 @Test func launchPlanConstructionIsInternalAndSessionScoped() throws {
     let repository = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -284,6 +274,16 @@ private final class EndpointFixture: @unchecked Sendable {
     deinit { close() }
 }
 #endif
+
+private struct FixtureSocketError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+private func acceptsRuntimeRecordJSON(_ object: [String: Any]) -> Bool {
+    guard let data = try? JSONSerialization.data(withJSONObject: object) else { return false }
+    return (try? MirageLibrary.decoder.decode(RuntimeRecord.self, from: data)) != nil
+}
 
 private struct LaunchFixture {
     let root: URL

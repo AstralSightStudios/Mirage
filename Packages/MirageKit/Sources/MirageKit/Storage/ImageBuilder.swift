@@ -7,6 +7,9 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif os(Windows)
+import WinSDK
+import ucrt
 #endif
 
 /// Builds the backing images a device boots from. These are the Swift
@@ -37,6 +40,13 @@ public enum ImageBuilder {
             }
             try StandaloneImageAccess.writeAll(descriptor, data: factory, offset: off_t(part.offset))
         }
+        #elseif os(Windows)
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Standalone image operations cannot target managed device storage")
+        }
+        guard size > 0 else { throw MirageError.invalid("NOR image size must be positive") }
+        try createErasedNOR(at: url, size: size)
+        try writeFactory(into: url, part: part, properties: properties)
         #else
         throw MirageError.invalid("Standalone image access is unavailable on this platform")
         #endif
@@ -58,6 +68,11 @@ public enum ImageBuilder {
         try buildNAND(at: generated, spec: spec, resource: stagedResource,
                       systemDir: stagedSystem, progress: progress)
         try StandaloneImageAccess.publish(generated, at: url, library: library)
+        #elseif os(Windows)
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Standalone image operations cannot target managed device storage")
+        }
+        try buildNAND(at: url, spec: spec, resource: resource, systemDir: systemDir, progress: progress)
         #else
         throw MirageError.invalid("Standalone image access is unavailable on this platform")
         #endif
@@ -83,6 +98,11 @@ public enum ImageBuilder {
         let generated = staging.appendingPathComponent("emmc.img")
         try buildEMMC(at: generated, spec: spec, firmwareDirectory: stagedFirmware, progress: progress)
         try StandaloneImageAccess.publish(generated, at: url, library: library)
+        #elseif os(Windows)
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Standalone image operations cannot target managed device storage")
+        }
+        try buildEMMC(at: url, spec: spec, firmwareDirectory: firmwareDirectory, progress: progress)
         #else
         throw MirageError.invalid("Standalone image access is unavailable on this platform")
         #endif
@@ -113,6 +133,12 @@ public enum ImageBuilder {
         }
         return try readGPT(from: input.descriptor, imageSize: Int64(opened.st_size),
                            name: URL(fileURLWithPath: input.path).lastPathComponent)
+        #elseif os(Windows)
+        guard try !library.isManagedDevicePath(url) else {
+            throw MirageError.invalid("Standalone GPT inspection cannot target managed device storage")
+        }
+        try beforeRead()
+        return try readGPT(url)
         #else
         throw MirageError.invalid("Standalone GPT access is unavailable on this platform")
         #endif
@@ -141,34 +167,18 @@ public enum ImageBuilder {
     /// transaction. It never reopens the image path.
     static func createErasedNOR(to descriptor: Int32, size: Int) throws {
         guard size > 0 else { throw MirageError.invalid("NOR image size must be positive") }
-        guard ftruncate(descriptor, off_t(size)) == 0 else {
-            throw MirageError.io("Cannot size staged NOR image: \(String(cString: strerror(errno)))")
-        }
+        try MirageFileIO.truncate(descriptor, size: Int64(size))
         let block = Data(repeating: 0xFF, count: min(chunk, size))
-        var offset: off_t = 0
-        while offset < off_t(size) {
-            let count = Int(min(off_t(block.count), off_t(size) - offset))
+        var offset: Int64 = 0
+        while offset < Int64(size) {
+            let count = Int(min(Int64(block.count), Int64(size) - offset))
             try writeAll(to: descriptor, data: block.prefix(count), offset: offset)
-            offset += off_t(count)
+            offset += Int64(count)
         }
     }
 
-    static func writeAll(to descriptor: Int32, data: Data, offset: off_t) throws {
-        let complete = data.withUnsafeBytes { buffer -> Bool in
-            guard let base = buffer.baseAddress else { return data.isEmpty }
-            var written = 0
-            while written < buffer.count {
-                let count = pwrite(descriptor, base.advanced(by: written), buffer.count - written,
-                                   offset + off_t(written))
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { return false }
-                written += count
-            }
-            return true
-        }
-        guard complete else {
-            throw MirageError.io("Cannot write managed image descriptor: \(String(cString: strerror(errno)))")
-        }
+    static func writeAll(to descriptor: Int32, data: Data, offset: Int64) throws {
+        try MirageFileIO.writeAll(descriptor, data: data, offset: offset)
     }
 
     /// The text of /factory.prop.
@@ -239,7 +249,7 @@ public enum ImageBuilder {
         guard part.offset >= 0, !overflow, Int64(end) <= imageSize else {
             throw MirageError.io("Managed image descriptor is too small for the factory partition")
         }
-        try writeAll(to: descriptor, data: data, offset: off_t(part.offset))
+        try writeAll(to: descriptor, data: data, offset: Int64(part.offset))
     }
 
     /// Reads /factory.prop back out of a NOR image.
@@ -253,29 +263,16 @@ public enum ImageBuilder {
         return try readFactoryRegion(region, part: part, name: nor.lastPathComponent)
     }
 
-    #if canImport(Darwin) || canImport(Glibc)
     static func readFactory(from descriptor: Int32, part: FactoryPartition) throws -> [FactoryIdentity.Property] {
         guard part.offset >= 0, part.size > 0 else {
             throw MirageError.invalid("Factory partition bounds are invalid")
         }
-        var region = Data(count: part.size)
-        let bytesRead = region.withUnsafeMutableBytes { buffer -> Int in
-            guard let base = buffer.baseAddress else { return -1 }
-            var completed = 0
-            while completed < buffer.count {
-                let count = pread(descriptor, base.advanced(by: completed), buffer.count - completed,
-                                  off_t(part.offset + completed))
-                guard count > 0 else { return -1 }
-                completed += count
-            }
-            return completed
-        }
-        guard bytesRead == part.size else {
+        let region = try MirageFileIO.readAll(descriptor, offset: Int64(part.offset), count: part.size)
+        guard region.count == part.size else {
             throw MirageError.io("Factory image is too small for the configured partition")
         }
         return try readFactoryRegion(region, part: part, name: "managed image")
     }
-    #endif
 
     private static func readFactoryRegion(_ region: Data, part: FactoryPartition,
                                           name: String) throws -> [FactoryIdentity.Property] {
@@ -493,10 +490,10 @@ public enum ImageBuilder {
     /// Builds a complete NAND image through an already-open managed stage.
     static func buildNAND(to descriptor: Int32, spec: NANDSpec, resource: URL?,
                           systemDir: URL? = nil, progress: Progress? = nil) throws {
-        guard spec.imageSize > 0,
-              ftruncate(descriptor, off_t(spec.imageSize)) == 0 else {
-            throw MirageError.io("Cannot size staged NAND image: \(String(cString: strerror(errno)))")
+        guard spec.imageSize > 0 else {
+            throw MirageError.invalid("NAND image size must be positive")
         }
+        try MirageFileIO.truncate(descriptor, size: Int64(spec.imageSize))
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         try output.seek(toOffset: 0)
         if let systemPages = spec.systemPages {
@@ -674,8 +671,8 @@ public enum ImageBuilder {
 
     static let sector = 512
     static let align = 1 << 20
-    static let basicData = UUID(uuidString: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")!
-    static let namespace = UUID(uuidString: "6F8A3C8E-1B70-4D2E-9A5E-0E3B7D1C1700")!
+    static let basicData = Foundation.UUID(uuidString: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")!
+    static let namespace = Foundation.UUID(uuidString: "6F8A3C8E-1B70-4D2E-9A5E-0E3B7D1C1700")!
 
     /// Partition plan for an eMMC: every romfs image aligned to 1 MiB, then
     /// the blank partitions the firmware formats on first mount.
@@ -747,9 +744,7 @@ public enum ImageBuilder {
         let (size, overflow) = spec.sizeGiB.multipliedReportingOverflow(by: 1 << 30)
         guard !overflow, size > 0 else { throw MirageError.invalid("Invalid eMMC image size") }
         let nsect = size / sector
-        guard ftruncate(descriptor, off_t(size)) == 0 else {
-            throw MirageError.io("Cannot size staged eMMC image: \(String(cString: strerror(errno)))")
-        }
+        try MirageFileIO.truncate(descriptor, size: Int64(size), sparse: true)
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
 
         var table = Data()
@@ -859,31 +854,43 @@ public enum ImageBuilder {
     static func readGPT(_ url: URL) throws -> [GPTPartition] {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
-        return try readGPT(from: fh.fileDescriptor, imageSize: Int64(try fh.seekToEnd()),
+        return try readGPT(from: fh, imageSize: Int64(try fh.seekToEnd()),
                            name: url.lastPathComponent)
     }
 
-    #if canImport(Darwin) || canImport(Glibc)
+    static func readGPT(from handle: FileHandle, imageSize: Int64,
+                        name: String = "managed image") throws -> [GPTPartition] {
+        #if os(Windows)
+        let saved = try handle.offset()
+        defer { try? handle.seek(toOffset: saved) }
+        return try parseGPT(imageSize: imageSize, name: name) { count, offset in
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.read(upToCount: count), data.count == count else {
+                throw MirageError.io("Cannot read GPT data from \(name)")
+            }
+            return data
+        }
+        #else
+        return try readGPT(from: handle.fileDescriptor, imageSize: imageSize, name: name)
+        #endif
+    }
+
     static func readGPT(from descriptor: Int32, imageSize: Int64,
                         name: String = "managed image") throws -> [GPTPartition] {
+        try parseGPT(imageSize: imageSize, name: name) { count, offset in
+            try MirageFileIO.readAll(descriptor, offset: Int64(offset), count: count)
+        }
+    }
+
+    private static func parseGPT(imageSize: Int64, name: String,
+                                 readBlock: (Int, UInt64) throws -> Data) throws -> [GPTPartition] {
         func readExactly(_ count: Int, at offset: UInt64) throws -> Data {
             guard count >= 0, offset <= UInt64(Int64.max),
                   UInt64(count) <= UInt64(imageSize) - min(offset, UInt64(imageSize)) else {
                 throw MirageError.io("GPT range is outside \(name)")
             }
-            var data = Data(count: count)
-            let readCount = data.withUnsafeMutableBytes { buffer -> Int in
-                guard let base = buffer.baseAddress else { return count == 0 ? 0 : -1 }
-                var completed = 0
-                while completed < count {
-                    let n = pread(descriptor, base.advanced(by: completed), count - completed,
-                                  off_t(offset + UInt64(completed)))
-                    guard n > 0 else { return -1 }
-                    completed += n
-                }
-                return completed
-            }
-            guard readCount == count else { throw MirageError.io("Cannot read GPT data from \(name)") }
+            let data = try readBlock(count, offset)
+            guard data.count == count else { throw MirageError.io("Cannot read GPT data from \(name)") }
             return data
         }
 
@@ -922,7 +929,6 @@ public enum ImageBuilder {
         }
         return parts
     }
-    #endif
 
     static func gptEntry(name: String, first: Int, last: Int) -> Data {
         var e = Data()
@@ -937,7 +943,7 @@ public enum ImageBuilder {
         return e
     }
 
-    static func gptHeader(my: Int, alt: Int, first: Int, last: Int, entries: Int, crc: UInt32, disk: UUID) -> Data {
+    static func gptHeader(my: Int, alt: Int, first: Int, last: Int, entries: Int, crc: UInt32, disk: Foundation.UUID) -> Data {
         var h = Data("EFI PART".utf8)
         h.append(le32(0x0001_0000))
         h.append(le32(92))
@@ -959,18 +965,18 @@ public enum ImageBuilder {
     }
 
     /// RFC 4122 name-based UUID (SHA-1), as Python's uuid.uuid5.
-    static func uuid5(_ ns: UUID, _ name: String) -> UUID {
+    static func uuid5(_ ns: Foundation.UUID, _ name: String) -> Foundation.UUID {
         var input = Data(withUnsafeBytes(of: ns.uuid) { Array($0) })
         input.append(Data(name.utf8))
         var b = Array(Insecure.SHA1.hash(data: input).prefix(16))
         b[6] = (b[6] & 0x0F) | 0x50
         b[8] = (b[8] & 0x3F) | 0x80
-        return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+        return Foundation.UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                      b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
     }
 
     /// Mixed-endian GUID bytes (Python's UUID.bytes_le).
-    static func guidLE(_ u: UUID) -> Data {
+    static func guidLE(_ u: Foundation.UUID) -> Data {
         let b = withUnsafeBytes(of: u.uuid) { Array($0) }
         return Data([b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6]] + b[8...])
     }
@@ -991,12 +997,272 @@ public enum ImageBuilder {
     static func le64(_ v: UInt64) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
 
     static func replace(_ url: URL, with tmp: URL) throws {
+        #if os(Windows)
+        try MirageFileIO.replaceFile(tmp, destination: url, allowOverwrite: true)
+        #else
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
         } else {
             try FileManager.default.moveItem(at: tmp, to: url)
         }
+        #endif
     }
+}
+
+enum MirageFileIO {
+    static func truncate(_ descriptor: Int32, size: Int64, sparse: Bool = false) throws {
+        guard size >= 0 else { throw MirageError.invalid("File size cannot be negative") }
+        #if os(Windows)
+        let handle = try winHandle(for: descriptor)
+        if sparse {
+            var returned: DWORD = 0
+            _ = DeviceIoControl(handle, DWORD(0x0009_00C4), nil, 0, nil, 0, &returned, nil)
+        }
+        var target = LARGE_INTEGER()
+        target.QuadPart = size
+        guard SetFilePointerEx(handle, target, nil, DWORD(FILE_BEGIN)),
+              SetEndOfFile(handle) else {
+            throw MirageError.io("Cannot size managed image (Win32 error \(GetLastError()))")
+        }
+        var zero = LARGE_INTEGER()
+        zero.QuadPart = 0
+        _ = SetFilePointerEx(handle, zero, nil, DWORD(FILE_BEGIN))
+        #else
+        guard ftruncate(descriptor, off_t(size)) == 0 else {
+            throw MirageError.io("Cannot size managed image: \(String(cString: strerror(errno)))")
+        }
+        #endif
+    }
+
+    static func readAll(_ descriptor: Int32, offset: Int64, count: Int) throws -> Data {
+        guard offset >= 0, count >= 0 else { throw MirageError.io("Invalid image read range") }
+        if count == 0 { return Data() }
+        #if os(Windows)
+        let handle = try winHandle(for: descriptor)
+        var saved = LARGE_INTEGER()
+        var zero = LARGE_INTEGER()
+        zero.QuadPart = 0
+        let hasSaved = SetFilePointerEx(handle, zero, &saved, DWORD(FILE_CURRENT))
+        defer { if hasSaved { _ = SetFilePointerEx(handle, saved, nil, DWORD(FILE_BEGIN)) } }
+        var target = LARGE_INTEGER()
+        target.QuadPart = offset
+        guard SetFilePointerEx(handle, target, nil, DWORD(FILE_BEGIN)) else {
+            throw MirageError.io("Cannot seek managed image (Win32 error \(GetLastError()))")
+        }
+        var data = Data(count: count)
+        let readCount = data.withUnsafeMutableBytes { buffer -> Int in
+            guard let base = buffer.baseAddress else { return -1 }
+            var completed = 0
+            while completed < count {
+                let toRead = DWORD(min(count - completed, 1 << 24))
+                var got: DWORD = 0
+                guard ReadFile(handle, base.advanced(by: completed), toRead, &got, nil),
+                      got > 0 else { return -1 }
+                completed += Int(got)
+            }
+            return completed
+        }
+        guard readCount == count else {
+            throw MirageError.io("Cannot read managed image descriptor")
+        }
+        return data
+        #else
+        var data = Data(count: count)
+        let readCount = data.withUnsafeMutableBytes { buffer -> Int in
+            guard let base = buffer.baseAddress else { return -1 }
+            var completed = 0
+            while completed < count {
+                let n = pread(descriptor, base.advanced(by: completed), count - completed,
+                              off_t(offset + Int64(completed)))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return -1 }
+                completed += n
+            }
+            return completed
+        }
+        guard readCount == count else {
+            throw MirageError.io("Cannot read managed image descriptor")
+        }
+        return data
+        #endif
+    }
+
+    static func writeAll(_ descriptor: Int32, data: Data, offset: Int64) throws {
+        guard offset >= 0 else { throw MirageError.io("Invalid image write offset") }
+        if data.isEmpty { return }
+        #if os(Windows)
+        let handle = try winHandle(for: descriptor)
+        var saved = LARGE_INTEGER()
+        var zero = LARGE_INTEGER()
+        zero.QuadPart = 0
+        let hasSaved = SetFilePointerEx(handle, zero, &saved, DWORD(FILE_CURRENT))
+        defer { if hasSaved { _ = SetFilePointerEx(handle, saved, nil, DWORD(FILE_BEGIN)) } }
+        var target = LARGE_INTEGER()
+        target.QuadPart = offset
+        guard SetFilePointerEx(handle, target, nil, DWORD(FILE_BEGIN)) else {
+            throw MirageError.io("Cannot seek managed image (Win32 error \(GetLastError()))")
+        }
+        let complete = data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return true }
+            var written = 0
+            while written < buffer.count {
+                let toWrite = DWORD(min(buffer.count - written, 1 << 24))
+                var put: DWORD = 0
+                guard WriteFile(handle, base.advanced(by: written), toWrite, &put, nil),
+                      put > 0 else { return false }
+                written += Int(put)
+            }
+            return true
+        }
+        guard complete else {
+            throw MirageError.io("Cannot write managed image descriptor (Win32 error \(GetLastError()))")
+        }
+        #else
+        let complete = data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return true }
+            var written = 0
+            while written < buffer.count {
+                let count = pwrite(descriptor, base.advanced(by: written), buffer.count - written,
+                                   off_t(offset + Int64(written)))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return false }
+                written += count
+            }
+            return true
+        }
+        guard complete else {
+            throw MirageError.io("Cannot write managed image descriptor: \(String(cString: strerror(errno)))")
+        }
+        #endif
+    }
+
+    #if os(Windows)
+    static func winHandle(for descriptor: Int32) throws -> HANDLE {
+        let raw = _get_osfhandle(descriptor)
+        guard raw != -1, let handle = HANDLE(bitPattern: raw), handle != INVALID_HANDLE_VALUE else {
+            throw MirageError.io("Invalid managed image file descriptor")
+        }
+        return handle
+    }
+
+    static func openReadOnly(_ url: URL) throws -> Int32? {
+        let native = windowsFilePath(url)
+        let opened = native.withCString(encodedAs: UTF16.self) { wpath in
+            CreateFileW(wpath,
+                        DWORD(GENERIC_READ),
+                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+                        nil,
+                        DWORD(OPEN_EXISTING),
+                        DWORD(FILE_ATTRIBUTE_NORMAL),
+                        nil)
+        }
+        guard let handle = opened, handle != INVALID_HANDLE_VALUE else {
+            let err = GetLastError()
+            if err == DWORD(ERROR_FILE_NOT_FOUND) || err == DWORD(ERROR_PATH_NOT_FOUND) {
+                return nil
+            }
+            throw MirageError.io("Cannot open managed image \(url.lastPathComponent) (Win32 error \(err))")
+        }
+        var info = BY_HANDLE_FILE_INFORMATION()
+        guard GetFileInformationByHandle(handle, &info),
+              (info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_DIRECTORY)) == 0 else {
+            CloseHandle(handle)
+            throw MirageError.io("Managed image path is not a regular file")
+        }
+        let fd = _open_osfhandle(Int(bitPattern: handle), Int32(_O_RDONLY | _O_BINARY))
+        guard fd >= 0 else {
+            CloseHandle(handle)
+            throw MirageError.io("Cannot convert managed image handle to file descriptor")
+        }
+        return fd
+    }
+
+    static func openReadWrite(_ url: URL, createNew: Bool) throws -> Int32 {
+        let native = windowsFilePath(url)
+        let disposition: DWORD = createNew ? DWORD(CREATE_NEW) : DWORD(OPEN_EXISTING)
+        let opened = native.withCString(encodedAs: UTF16.self) { wpath in
+            CreateFileW(wpath,
+                        DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ),
+                        nil,
+                        disposition,
+                        DWORD(FILE_ATTRIBUTE_NORMAL),
+                        nil)
+        }
+        guard let handle = opened, handle != INVALID_HANDLE_VALUE else {
+            throw MirageError.io("Cannot open staged image \(url.lastPathComponent) (Win32 error \(GetLastError()))")
+        }
+        var info = BY_HANDLE_FILE_INFORMATION()
+        guard GetFileInformationByHandle(handle, &info),
+              (info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_DIRECTORY)) == 0 else {
+            CloseHandle(handle)
+            throw MirageError.io("Staged image path is not a regular file")
+        }
+        let fd = _open_osfhandle(Int(bitPattern: handle), Int32(_O_RDWR | _O_BINARY))
+        guard fd >= 0 else {
+            CloseHandle(handle)
+            throw MirageError.io("Cannot convert staged image handle to file descriptor")
+        }
+        return fd
+    }
+
+    static func size(of descriptor: Int32) throws -> Int64 {
+        let handle = try winHandle(for: descriptor)
+        var li = LARGE_INTEGER()
+        guard GetFileSizeEx(handle, &li), li.QuadPart >= 0 else {
+            throw MirageError.io("Cannot read managed image size (Win32 error \(GetLastError()))")
+        }
+        return li.QuadPart
+    }
+
+    static func sync(_ descriptor: Int32) throws {
+        let handle = try winHandle(for: descriptor)
+        guard FlushFileBuffers(handle) else {
+            throw MirageError.io("Cannot flush managed image (Win32 error \(GetLastError()))")
+        }
+    }
+
+    static func close(_ descriptor: Int32) {
+        _ = _close(descriptor)
+    }
+
+    static func duplicate(_ descriptor: Int32) throws -> Int32 {
+        let dup = _dup(descriptor)
+        guard dup >= 0 else {
+            throw MirageError.io("Cannot duplicate managed image descriptor")
+        }
+        return dup
+    }
+
+    static func replaceFile(_ source: URL, destination: URL, allowOverwrite: Bool) throws {
+        let srcPath = windowsFilePath(source)
+        let dstPath = windowsFilePath(destination)
+        let flags: DWORD = allowOverwrite
+            ? DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            : DWORD(MOVEFILE_WRITE_THROUGH)
+        let moved = srcPath.withCString(encodedAs: UTF16.self) { wsrc in
+            dstPath.withCString(encodedAs: UTF16.self) { wdst in
+                MoveFileExW(wsrc, wdst, flags)
+            }
+        }
+        guard moved else {
+            throw MirageError.io("Cannot publish \(destination.lastPathComponent) (Win32 error \(GetLastError()))")
+        }
+    }
+
+    static func copyFileExclusive(_ source: URL, destination: URL) throws {
+        let srcPath = windowsFilePath(source)
+        let dstPath = windowsFilePath(destination)
+        let copied = srcPath.withCString(encodedAs: UTF16.self) { wsrc in
+            dstPath.withCString(encodedAs: UTF16.self) { wdst in
+                CopyFileW(wsrc, wdst, true)
+            }
+        }
+        guard copied else {
+            throw MirageError.io("Cannot stage copy of \(source.lastPathComponent) (Win32 error \(GetLastError()))")
+        }
+    }
+    #endif
 }
 
 #if canImport(Darwin)
@@ -1256,21 +1522,7 @@ enum ManagedImageTransaction {
     }
 
     static func writeAll(_ descriptor: Int32, data: Data, offset: off_t) throws {
-        let complete = data.withUnsafeBytes { buffer -> Bool in
-            guard let base = buffer.baseAddress else { return data.isEmpty }
-            var written = 0
-            while written < buffer.count {
-                let count = pwrite(descriptor, base.advanced(by: written), buffer.count - written,
-                                   offset + off_t(written))
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { return false }
-                written += count
-            }
-            return true
-        }
-        guard complete else {
-            throw MirageError.io("Cannot write staged managed image: \(String(cString: strerror(errno)))")
-        }
+        try MirageFileIO.writeAll(descriptor, data: data, offset: Int64(offset))
     }
 
     private struct OpenDirectory {
@@ -1364,7 +1616,7 @@ enum ManagedImageTransaction {
                 return completed
             }
             guard count == wanted else { throw MirageError.io("Cannot read complete managed image descriptor") }
-            try ImageBuilder.writeAll(to: destination, data: Data(bytes.prefix(count)), offset: off_t(offset))
+            try ImageBuilder.writeAll(to: destination, data: Data(bytes.prefix(count)), offset: offset)
             offset += Int64(count)
         }
     }
@@ -1737,6 +1989,340 @@ private enum StandaloneImageAccess {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(descriptor, F_GETPATH, &buffer) == 0 else { return "/" }
         return String(cString: buffer)
+    }
+}
+#elseif os(Windows)
+enum ManagedImageTransaction {
+    static func withRead<T>(library: MirageLibrary, device: VirtualDevice,
+                            role: DeviceStorage.ImageFile.Role,
+                            whileHoldingDevice deviceLock: DeviceLaunchLock,
+                            whileHoldingProfile profileLock: ProfileLaunchLock,
+                            body: (Int32, Int64) throws -> T) throws -> T {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock)
+        let url = imageURL(library: library, deviceID: device.id, role: role)
+        guard let descriptor = try MirageFileIO.openReadOnly(url) else {
+            throw MirageError.notFound("Managed \(role.title) image is missing")
+        }
+        defer { MirageFileIO.close(descriptor) }
+        let fileSize = try MirageFileIO.size(of: descriptor)
+        return try body(descriptor, fileSize)
+    }
+
+    static func create(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role, expectedSize: Int64,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        guard expectedSize > 0 else { throw MirageError.invalid("Managed image size must be positive") }
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock, role: role)
+        let dir = library.deviceDirectory(device.id)
+        try ensureDeviceDirectory(dir)
+        let finalURL = dir.appendingPathComponent(imageName(role))
+        guard !FileManager.default.fileExists(atPath: finalURL.path) else {
+            throw MirageError.invalid("Managed \(role.title) image already exists")
+        }
+        let stageURL = dir.appendingPathComponent(".\(imageName(role)).stage-\(Foundation.UUID().uuidString.lowercased())")
+        let stageFD = try MirageFileIO.openReadWrite(stageURL, createNew: true)
+        var closed = false
+        var published = false
+        defer {
+            if !closed { MirageFileIO.close(stageFD) }
+            if !published { try? FileManager.default.removeItem(at: stageURL) }
+        }
+        try body(stageFD)
+        let actualSize = try MirageFileIO.size(of: stageFD)
+        guard actualSize == expectedSize else {
+            throw MirageError.invalid("Staged \(role.title) image has an unexpected size")
+        }
+        try MirageFileIO.sync(stageFD)
+        MirageFileIO.close(stageFD)
+        closed = true
+        try MirageFileIO.replaceFile(stageURL, destination: finalURL, allowOverwrite: false)
+        published = true
+    }
+
+    static func update(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        try updateResult(library: library, device: device, role: role,
+                         whileHoldingDevice: deviceLock, whileHoldingProfile: profileLock,
+                         body: body)
+    }
+
+    @discardableResult
+    static func updateResult<T>(library: MirageLibrary, device: VirtualDevice,
+                                role: DeviceStorage.ImageFile.Role,
+                                whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                whileHoldingProfile profileLock: ProfileLaunchLock,
+                                expectedSize: Int64? = nil,
+                                publishWhen: (T) -> Bool = { _ in true },
+                                body: (Int32) throws -> T) throws -> T {
+        let update = try StagedUpdate.open(library: library, device: device, role: role,
+                                           deviceLock: deviceLock, profileLock: profileLock)
+        defer { update.close() }
+        let result = try body(update.descriptor)
+        if publishWhen(result) { try update.publish(expectedSize: expectedSize) }
+        return result
+    }
+
+    @discardableResult
+    static func updateResultAsync<T>(library: MirageLibrary, device: VirtualDevice,
+                                     role: DeviceStorage.ImageFile.Role,
+                                     whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                     whileHoldingProfile profileLock: ProfileLaunchLock,
+                                     expectedSize: Int64? = nil,
+                                     publishWhen: (T) -> Bool = { _ in true },
+                                     body: (Int32) async throws -> T) async throws -> T {
+        let update = try StagedUpdate.open(library: library, device: device, role: role,
+                                           deviceLock: deviceLock, profileLock: profileLock)
+        defer { update.close() }
+        let result = try await body(update.descriptor)
+        if publishWhen(result) { try update.publish(expectedSize: expectedSize) }
+        return result
+    }
+
+    private final class StagedUpdate {
+        let role: DeviceStorage.ImageFile.Role
+        let finalURL: URL
+        let stageURL: URL
+        let originalSize: Int64
+        let descriptor: Int32
+        private var descriptorClosed = false
+        private var published = false
+
+        private init(role: DeviceStorage.ImageFile.Role, finalURL: URL, stageURL: URL,
+                     originalSize: Int64, descriptor: Int32) {
+            self.role = role
+            self.finalURL = finalURL
+            self.stageURL = stageURL
+            self.originalSize = originalSize
+            self.descriptor = descriptor
+        }
+
+        static func open(library: MirageLibrary, device: VirtualDevice,
+                         role: DeviceStorage.ImageFile.Role,
+                         deviceLock: DeviceLaunchLock,
+                         profileLock: ProfileLaunchLock) throws -> StagedUpdate {
+            try validateAuthority(library: library, device: device,
+                                  deviceLock: deviceLock, profileLock: profileLock, role: role)
+            let dir = library.deviceDirectory(device.id)
+            try ensureDeviceDirectory(dir)
+            let finalURL = dir.appendingPathComponent(imageName(role))
+            guard let origFD = try MirageFileIO.openReadOnly(finalURL) else {
+                throw MirageError.notFound("Managed \(role.title) image is missing")
+            }
+            let originalSize = try MirageFileIO.size(of: origFD)
+            MirageFileIO.close(origFD)
+
+            let stageURL = dir.appendingPathComponent(".\(imageName(role)).stage-\(Foundation.UUID().uuidString.lowercased())")
+            try MirageFileIO.copyFileExclusive(finalURL, destination: stageURL)
+            do {
+                let stageFD = try MirageFileIO.openReadWrite(stageURL, createNew: false)
+                return StagedUpdate(role: role, finalURL: finalURL, stageURL: stageURL,
+                                    originalSize: originalSize, descriptor: stageFD)
+            } catch {
+                try? FileManager.default.removeItem(at: stageURL)
+                throw error
+            }
+        }
+
+        func publish(expectedSize: Int64?) throws {
+            let actualSize = try MirageFileIO.size(of: descriptor)
+            let requiredSize = expectedSize ?? originalSize
+            guard requiredSize >= 0, actualSize == requiredSize else {
+                throw MirageError.io("Staged \(role.title) image has an unexpected size")
+            }
+            try MirageFileIO.sync(descriptor)
+            if !descriptorClosed {
+                MirageFileIO.close(descriptor)
+                descriptorClosed = true
+            }
+            try MirageFileIO.replaceFile(stageURL, destination: finalURL, allowOverwrite: true)
+            published = true
+        }
+
+        func close() {
+            if !descriptorClosed {
+                MirageFileIO.close(descriptor)
+                descriptorClosed = true
+            }
+            if !published {
+                try? FileManager.default.removeItem(at: stageURL)
+            }
+        }
+
+        deinit { close() }
+    }
+
+    static func validateDeviceDirectory(library: MirageLibrary, device: VirtualDevice,
+                                         whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                         whileHoldingProfile profileLock: ProfileLaunchLock) throws {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock)
+        try ensureDeviceDirectory(library.deviceDirectory(device.id))
+    }
+
+    static func exists(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock) throws -> Bool {
+        try validateAuthority(library: library, device: device,
+                              deviceLock: deviceLock, profileLock: profileLock, role: role)
+        let url = imageURL(library: library, deviceID: device.id, role: role)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return false
+        }
+        guard !isDir.boolValue else {
+            throw MirageError.io("Managed \(role.title) path is a directory, not a regular file")
+        }
+        return true
+    }
+
+    static func size(of descriptor: Int32) throws -> Int64 {
+        try MirageFileIO.size(of: descriptor)
+    }
+
+    static func writeAll(_ descriptor: Int32, data: Data, offset: Int64) throws {
+        try MirageFileIO.writeAll(descriptor, data: data, offset: offset)
+    }
+
+    static func copy(from source: Int32, size: Int64, to destination: Int32) throws {
+        guard size >= 0 else { throw MirageError.invalid("Managed image size is invalid") }
+        var offset: Int64 = 0
+        while offset < size {
+            let wanted = Int(min(Int64(1 << 20), size - offset))
+            let chunk = try MirageFileIO.readAll(source, offset: offset, count: wanted)
+            try MirageFileIO.writeAll(destination, data: chunk, offset: offset)
+            offset += Int64(chunk.count)
+        }
+    }
+
+    private static func validateAuthority(library: MirageLibrary, device: VirtualDevice,
+                                          deviceLock: DeviceLaunchLock,
+                                          profileLock: ProfileLaunchLock,
+                                          role: DeviceStorage.ImageFile.Role? = nil) throws {
+        try deviceLock.assertHeld(library: library, deviceID: device.id)
+        try profileLock.assertHeld(library: library, profileID: device.profileID)
+        guard let profile = library.profile(device.profileID) else {
+            throw MirageError.notFound("Device profile \(device.profileID) does not exist")
+        }
+        if let role {
+            let enabled: Bool
+            switch role {
+            case .mainNOR: enabled = profile.storage.mainNOR
+            case .sensorNOR: enabled = profile.storage.sensorNORSize != nil
+            case .nand: enabled = profile.storage.nand != nil
+            case .emmc: enabled = profile.storage.emmc != nil
+            }
+            guard enabled else {
+                throw MirageError.invalid("\(role.title) is not enabled by the device profile")
+            }
+        }
+        try RuntimeOwnerGate.requireInactive(library: library, device: device,
+                                             whileHolding: deviceLock)
+    }
+
+    private static func ensureDeviceDirectory(_ dir: URL) throws {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) {
+            guard isDir.boolValue else {
+                throw MirageError.io("Managed device path is not a directory")
+            }
+            return
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    private static func imageURL(library: MirageLibrary, deviceID: Foundation.UUID,
+                                 role: DeviceStorage.ImageFile.Role) -> URL {
+        library.deviceDirectory(deviceID).appendingPathComponent(imageName(role))
+    }
+
+    private static func imageName(_ role: DeviceStorage.ImageFile.Role) -> String {
+        switch role {
+        case .mainNOR: return "nor.img"
+        case .sensorNOR: return "sensor-nor.img"
+        case .nand: return "nand.img"
+        case .emmc: return "emmc.img"
+        }
+    }
+}
+#else
+enum ManagedImageTransaction {
+    static func withRead<T>(library: MirageLibrary, device: VirtualDevice,
+                            role: DeviceStorage.ImageFile.Role,
+                            whileHoldingDevice deviceLock: DeviceLaunchLock,
+                            whileHoldingProfile profileLock: ProfileLaunchLock,
+                            body: (Int32, Int64) throws -> T) throws -> T {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func create(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role, expectedSize: Int64,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func update(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock,
+                       body: (Int32) throws -> Void) throws {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    @discardableResult
+    static func updateResult<T>(library: MirageLibrary, device: VirtualDevice,
+                                role: DeviceStorage.ImageFile.Role,
+                                whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                whileHoldingProfile profileLock: ProfileLaunchLock,
+                                expectedSize: Int64? = nil,
+                                publishWhen: (T) -> Bool = { _ in true },
+                                body: (Int32) throws -> T) throws -> T {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    @discardableResult
+    static func updateResultAsync<T>(library: MirageLibrary, device: VirtualDevice,
+                                     role: DeviceStorage.ImageFile.Role,
+                                     whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                     whileHoldingProfile profileLock: ProfileLaunchLock,
+                                     expectedSize: Int64? = nil,
+                                     publishWhen: (T) -> Bool = { _ in true },
+                                     body: (Int32) async throws -> T) async throws -> T {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func validateDeviceDirectory(library: MirageLibrary, device: VirtualDevice,
+                                         whileHoldingDevice deviceLock: DeviceLaunchLock,
+                                         whileHoldingProfile profileLock: ProfileLaunchLock) throws {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func exists(library: MirageLibrary, device: VirtualDevice,
+                       role: DeviceStorage.ImageFile.Role,
+                       whileHoldingDevice deviceLock: DeviceLaunchLock,
+                       whileHoldingProfile profileLock: ProfileLaunchLock) throws -> Bool {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func size(of descriptor: Int32) throws -> Int64 {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func writeAll(_ descriptor: Int32, data: Data, offset: Int64) throws {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
+    }
+
+    static func copy(from source: Int32, size: Int64, to destination: Int32) throws {
+        throw MirageError.invalid("Managed image transactions are unavailable on this platform")
     }
 }
 #endif

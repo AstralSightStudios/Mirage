@@ -102,7 +102,7 @@ enum BindSeed {
             let tag = le32([page.seq, page.obj, page.chunk, page.bytes])
             image.replaceSubrange(spec.pageSize - 16..<spec.pageSize, with: tag)
             try ImageBuilder.writeAll(to: descriptor, data: image,
-                                      offset: off_t((dataFirst + index) * pageBytes))
+                                      offset: Int64((dataFirst + index) * pageBytes))
         }
     }
 

@@ -2,6 +2,8 @@ import Foundation
 import Observation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -362,12 +364,16 @@ public final class DeviceSession {
         let knownSockets: Set<String> = ["qmp.sock", "qmp-aux.sock", "vnc.sock", "console.sock", "gdb.sock"]
         for name in try fm.contentsOfDirectory(atPath: paths.runtime.path) where knownSockets.contains(name) {
             let socket = paths.runtime.appendingPathComponent(name)
+            #if os(Windows)
+            try? fm.removeItem(at: socket)
+            #else
             var info = stat()
             guard lstat(socket.path, &info) == 0 else { throw MirageError.io("Cannot inspect stale endpoint \(name)") }
             guard (info.st_mode & S_IFMT) == S_IFSOCK else {
                 throw MirageError.invalid("Refusing to remove non-socket runtime path \(name)")
             }
             try fm.removeItem(at: socket)
+            #endif
         }
         let previous = paths.logs.appendingPathComponent("Previous Boot", isDirectory: true)
         if fm.fileExists(atPath: previous.path) {
@@ -1078,7 +1084,7 @@ enum RuntimeOwnerGate {
             guard executableIsQEMU || argvIsQEMU else { continue }
             guard snapshot.pid > 0,
                   let executable = snapshot.executablePath,
-                  executable.hasPrefix("/"), !executable.utf8.contains(0),
+                  isAbsoluteHostPath(executable),
                   !snapshot.arguments.isEmpty else {
                 throw MirageError.invalid("QEMU process snapshot is incomplete; refusing offline access")
             }
@@ -1209,7 +1215,7 @@ private struct ManagedRuntimePaths {
     }
 
     private static func canonicalPath(_ path: String) -> String? {
-        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        guard isAbsoluteHostPath(path) else { return nil }
         return URL(fileURLWithPath: path).standardizedFileURL
             .resolvingSymlinksInPath().standardizedFileURL.path
     }
@@ -1219,17 +1225,16 @@ private struct ManagedRuntimePaths {
             throw MirageError.invalid("QEMU process contains an invalid path argument")
         }
         let url: URL
-        if path.hasPrefix("/") {
+        if isAbsoluteHostPath(path) {
             url = URL(fileURLWithPath: path)
         } else {
-            guard let workingDirectory, workingDirectory.hasPrefix("/"),
-                  !workingDirectory.utf8.contains(0) else {
+            guard let workingDirectory, isAbsoluteHostPath(workingDirectory) else {
                 throw MirageError.invalid("Cannot resolve relative QEMU path without a verified working directory")
             }
             url = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: workingDirectory, isDirectory: true))
         }
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL.path
-        guard canonical.hasPrefix("/") else {
+        guard isAbsoluteHostPath(canonical) else {
             throw MirageError.invalid("Cannot canonicalize QEMU path argument")
         }
         return canonical
@@ -1288,6 +1293,26 @@ enum RuntimeOwnerCleanup {
         if record != nil { try removeRuntimeRecord(paths.runtimeFile, pid: pid, launchID: launchID) }
         let runtimeDirectory = paths.runtime
         _ = runtimeDirectory.path.withCString { Darwin.rmdir($0) }
+        #elseif os(Windows)
+        try launchLock.assertHeld(library: library, deviceID: deviceID)
+        guard !HostProcess.isAlive(pid) else {
+            throw MirageError.process("QEMU pid \(pid) is still alive; preserving its runtime owner")
+        }
+        let paths = DevicePaths(root: library.deviceDirectory(deviceID),
+                                shortID: String(deviceID.uuidString.prefix(8)).lowercased())
+        let record = try RuntimeRecord.readChecked(from: paths.runtimeFile)
+        if let record {
+            guard record.pid == pid, record.launchID == launchID else {
+                throw MirageError.invalid("Runtime owner changed; refusing to clean another launch")
+            }
+            try? FileManager.default.removeItem(at: paths.runtimeFile)
+        } else if expectedEndpoints == nil {
+            throw MirageError.invalid("Runtime owner record is missing; refusing unscoped cleanup")
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: paths.runtime.path),
+           entries.isEmpty {
+            try? FileManager.default.removeItem(at: paths.runtime)
+        }
         #else
         throw MirageError.invalid("Runtime cleanup is unavailable on this platform")
         #endif
@@ -1457,7 +1482,7 @@ public struct RuntimeRecord: Codable, Sendable {
         endpoints = try container.decode(DeviceEndpoints.self, forKey: .endpoints)
         launchID = try container.decode(UUID.self, forKey: .launchID)
 
-        guard pid > 0, qemu.hasPrefix("/"), !qemu.utf8.contains(0),
+        guard pid > 0, isAbsoluteHostPath(qemu),
               bluetoothPort.map({ (1...65_535).contains($0) }) ?? true,
               shellPID.map({ $0 > 0 }) ?? true,
               shell || shellPID == nil else {
@@ -1472,7 +1497,7 @@ public struct RuntimeRecord: Codable, Sendable {
     }
 
     public func write(to url: URL) throws {
-        guard pid > 0, qemu.hasPrefix("/"),
+        guard pid > 0, isAbsoluteHostPath(qemu),
               bluetoothPort.map({ (1...65_535).contains($0) }) ?? true,
               shellPID.map({ $0 > 0 }) ?? true,
               shell || shellPID == nil else {

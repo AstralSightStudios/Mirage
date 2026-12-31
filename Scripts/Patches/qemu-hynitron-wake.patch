@@ -1,6 +1,6 @@
 --- a/hw/input/hynitron_ts.c
 +++ b/hw/input/hynitron_ts.c
-@@ -580,15 +580,11 @@
+@@ -581,15 +581,11 @@
          return;
      }
      if (s->asleep) {
@@ -19,4 +19,4 @@
 -        }
          return;
      }
-     if (s->btn != s->btn_reported) {
+     if (s->lcdc && !bes_lcdc_panel_visible(s->lcdc)) {

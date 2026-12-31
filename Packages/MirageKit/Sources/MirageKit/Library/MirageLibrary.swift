@@ -88,7 +88,7 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     func canonicalFilePath(for url: URL) throws -> String {
-        guard url.isFileURL, url.path.hasPrefix("/") else {
+        guard url.isFileURL, isAbsoluteHostPath(url.path) else {
             throw MirageError.invalid("Image paths must be absolute file URLs")
         }
         let standardized = url.standardizedFileURL
@@ -119,7 +119,13 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     private static func isWithin(_ path: String, root: String) -> Bool {
-        path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        #if os(Windows)
+        let lhs = path.replacingOccurrences(of: "\\", with: "/").lowercased()
+        let rhs = root.replacingOccurrences(of: "\\", with: "/").lowercased()
+        return lhs == rhs || lhs.hasPrefix(rhs.hasSuffix("/") ? rhs : rhs + "/")
+        #else
+        return path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        #endif
     }
 
     static let encoder: JSONEncoder = {
@@ -353,3 +359,24 @@ extension MirageLibrary {
         }
     }
 }
+
+func isAbsoluteHostPath(_ path: String) -> Bool {
+    guard !path.isEmpty, !path.utf8.contains(0) else { return false }
+    #if os(Windows)
+    if path.hasPrefix("/") || path.hasPrefix("\\") { return true }
+    let chars = Array(path)
+    return chars.count >= 3 && chars[0].isASCII && chars[0].isLetter &&
+        chars[1] == ":" && (chars[2] == "/" || chars[2] == "\\")
+    #else
+    return path.hasPrefix("/")
+    #endif
+}
+
+#if os(Windows)
+func windowsFilePath(_ url: URL) -> String {
+    url.withUnsafeFileSystemRepresentation { ptr in
+        if let ptr { return String(cString: ptr) }
+        return url.path
+    }
+}
+#endif
