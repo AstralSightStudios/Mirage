@@ -14,6 +14,7 @@ struct DeviceScreen: GtkWidgetRepresentable {
     /// Size on the stage, in points.
     let width: Int
     let height: Int
+    var cornerRadius: Double = 0
 
     @MainActor
     final class Coordinator {
@@ -56,13 +57,15 @@ struct DeviceScreen: GtkWidgetRepresentable {
             c.feed.key(qcode, down: down, profile: profile)
             return true
         }
-        c.feed.attach(session, panel: (profile.screen.width, profile.screen.height))
+        c.feed.attach(session, panel: (profile.screen.width, profile.screen.height),
+                      hasHomeButton: profile.buttons.contains { $0.qcode == "home" })
         return picture
     }
 
     func updateGtkWidget(_ picture: Gtk.Picture, context: Context) {
         context.coordinator.profile = profile
-        context.coordinator.feed.attach(session, panel: (profile.screen.width, profile.screen.height))
+        context.coordinator.feed.attach(session, panel: (profile.screen.width, profile.screen.height),
+                                        hasHomeButton: profile.buttons.contains { $0.qcode == "home" })
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, gtkWidget: Gtk.Picture, context: Context) -> ViewSize {

@@ -15,42 +15,96 @@ struct DeviceSettingsView: View {
     var body: some View {
         let session = model.session(device.id)
         VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("\(device.name) Settings")
+                    .font(.title3)
+                    .emphasized()
+                Spacer()
+            }
+            .padding(.bottom, 12)
+
+            Divider()
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(device.name) Settings").font(.headline)
                     InspectorSection("Boot") {
-                        Toggle("NuttX shell on the console", isOn: $options.shell)
-                        Footnote("Starts the firmware’s own sh builtin at boot through the gdbstub, like a debug probe. The firmware is not modified.")
-                        Toggle("Bluetooth bridge", isOn: $options.bluetoothBridge)
-                        Footnote("Serves the band’s radio as a standard HCI controller over TCP, for companion apps.")
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("NuttX shell on the console")
+                                Footnote("Starts the firmware’s own sh builtin at boot through the gdbstub, like a debug probe. The firmware is not modified.")
+                            }
+                            Spacer(minLength: 12)
+                            Toggle("", isOn: $options.shell)
+                                .toggleStyle(.switch)
+                        }
+                        Divider()
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Bluetooth bridge")
+                                Footnote("Serves the device’s radio as a standard HCI controller over TCP, for companion apps.")
+                            }
+                            Spacer(minLength: 12)
+                            Toggle("", isOn: $options.bluetoothBridge)
+                                .toggleStyle(.switch)
+                        }
                         if options.bluetoothBridge {
-                            HStack {
+                            Divider()
+                            HStack(spacing: 12) {
                                 Text("Port")
-                                TextField("Automatic", text: $port).frame(width: 120)
+                                Spacer()
+                                TextField("Automatic", text: $port)
+                                    .frame(width: 150.0)
                             }
                         }
                     }
+
                     InspectorSection("Debugging") {
-                        HStack {
+                        HStack(spacing: 12) {
                             Text("Log items (-d)")
+                            Spacer()
                             TextField("e.g. guest_errors,unimp", text: $options.debugLog)
+                                .frame(width: 260.0)
                         }
-                        Text("Trace events (-trace), one per line")
-                        TextEditor(text: $traces).frame(height: 60)
-                        Text("Extra QEMU arguments, one per line")
-                        TextEditor(text: $extra).frame(height: 90)
+                        Divider()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Trace events (-trace)")
+                            Footnote("One event pattern per line (e.g. bes_btss_*)")
+                            TextEditor(text: $traces)
+                                .frame(height: 54.0)
+                        }
+                        Divider()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Extra QEMU arguments")
+                            Footnote("One argument per line")
+                            TextEditor(text: $extra)
+                                .frame(height: 68.0)
+                        }
                         Footnote("Applied at the next boot. Logs go to the device’s Logs folder.")
                     }
+
                     if let cmd = session.commandLine {
                         InspectorSection("Last Command Line") {
-                            Text(cmd).font(.caption).textSelectionEnabled()
+                            HStack {
+                                Footnote("QEMU invocation")
+                                Spacer()
+                                CopyButton(text: cmd, label: "Copy Command", iconOnly: true)
+                            }
+                            Text(cmd)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.gray)
+                                .textSelectionEnabled()
                         }
                     }
                 }
-                .padding(16)
+                .padding(.top, 4)
+                .padding(.bottom, 12)
+                .padding(.trailing, 4)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             Divider()
-            HStack {
+
+            HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") {
@@ -64,10 +118,11 @@ struct DeviceSettingsView: View {
                     model.update(d)
                     dismiss()
                 }
+                .winUIAccentButton()
             }
-            .padding(12)
+            .padding(.top, 14)
         }
-        .frame(width: 540, height: 600)
+        .frame(width: 520.0, height: 590.0)
         .onAppear {
             options = device.options
             extra = device.options.extraArguments.joined(separator: "\n")

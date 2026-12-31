@@ -13,35 +13,50 @@ struct AppsTab: View {
     var body: some View {
         let ab = model.astrobox
         let session = model.session(device.id)
-        let connected = ab.isConnected(device.id)
+        let abState = ab.state
+        let abDeviceID = ab.deviceID
+        let abConnectingHere = abState == .connecting && abDeviceID == device.id
+        let connected = abDeviceID == device.id && abState == .connected
+        let _ = ab.log.count
+        let _ = ab.lastError
         VStack(alignment: .leading, spacing: 0) {
             if model.isManagedByAstroBox(device.id) || model.astroboxSendingDeviceID == device.id {
-                Button("恢复内置管理") { model.resumeBuiltInCompanion(device.id) }
-                    .disabled(model.astroboxSendingDeviceID != nil)
+                InspectorSection("AstroBox Handoff") {
+                    Text("当前设备已交由 AstroBox 管理").emphasized()
+                    Footnote("恢复内置应用管理前，请先在 AstroBox 断开桥接。")
+                    Button("恢复内置管理") { model.resumeBuiltInCompanion(device.id) }
+                        .winUIAccentButton()
+                        .disabled(model.astroboxSendingDeviceID != nil)
+                }
             } else if !ab.isAvailable {
+                #if os(Windows)
+                unavailable("Companion core not built",
+                            "Build it with Scripts\\build-companion-core.ps1, then rebuild Mirage, to manage watchfaces and quick apps.")
+                #else
                 unavailable("Companion core not built",
                             "This build of Mirage doesn’t include the companion core, so watchfaces and quick apps can’t be managed.")
+                #endif
             } else if !device.binding.bound {
                 unavailable("Device not bound",
                             "The companion core connects to bound devices. Turn on “Bound to a phone” in Binding.")
             } else if !device.options.bluetoothBridge {
-                unavailable("Bluetooth bridge off", "Enable the Bluetooth bridge in the device’s Settings.")
+                unavailable("Bluetooth bridge off", "Enable the Bluetooth bridge in Device Settings.")
             } else if !session.state.isActive {
                 unavailable("Device not running", "Boot the device, then connect the companion core to it.")
             } else {
                 InspectorSection("Companion") {
-                    HStack {
-                        StateDot(active: connected, busy: ab.state == .connecting && ab.deviceID == device.id)
+                    HStack(spacing: 8) {
+                        StateDot(active: connected, busy: abConnectingHere)
                         VStack(alignment: .leading, spacing: 1) {
                             if connected, let info = ab.info {
-                                Text(info.name.isEmpty ? "Connected" : info.name)
+                                Text(info.name.isEmpty ? "Connected" : info.name).emphasized()
                                 Footnote("\(info.model) · \(info.firmwareVersion)")
-                            } else if ab.state == .connecting && ab.deviceID == device.id {
-                                Text("Connecting…")
-                                Footnote("Confirm the pairing request on the device the first time.")
+                            } else if abConnectingHere {
+                                Text("Connecting…").emphasized()
+                                Footnote("Confirm the pairing request on the device if prompted.")
                             } else {
-                                Text("Not connected")
-                                Footnote(ab.deviceID != nil && ab.deviceID != device.id && ab.state == .connected
+                                Text("Not connected").emphasized()
+                                Footnote(abDeviceID != nil && abDeviceID != device.id && abState == .connected
                                          ? "Connected to another device"
                                          : "Bluetooth bridge 127.0.0.1:\(session.bluetoothPort.map(String.init) ?? "—")")
                             }
@@ -49,7 +64,9 @@ struct AppsTab: View {
                         Spacer()
                         if connected {
                             Button("Disconnect") { Task { await ab.disconnect() } }
-                        } else if !(ab.state == .connecting && ab.deviceID == device.id) {
+                        } else if abConnectingHere {
+                            Button("Cancel") { Task { await ab.disconnect() } }
+                        } else {
                             Button("Connect") {
                                 guard let port = session.bluetoothPort else { return }
                                 Task {
@@ -57,45 +74,49 @@ struct AppsTab: View {
                                                      stateDirectory: model.library.paths(for: device).astrobox)
                                 }
                             }
+                            .winUIAccentButton()
                             .disabled(session.bluetoothPort == nil || session.state != .running)
                         }
                     }
                     if connected, let info = ab.info {
-                        InfoRow(label: "Serial Number", value: info.serialNumber)
+                        Divider()
+                        InfoRow(label: "Serial Number", value: info.serialNumber, mono: true)
                         InfoRow(label: "Firmware", value: info.firmwareVersion)
                         if let b = info.battery { InfoRow(label: "Battery", value: "\(b)%") }
                     }
                 }
                 if connected {
-                    InspectorSection {
+                    InspectorSection("Install") {
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Install")
-                                Footnote(".canopus, .rpk quick apps, or watchface packages")
+                                Text("Install App or Watchface")
+                                Footnote(".canopus, .rpk quick apps, or .bin/.mwz watchfaces")
                             }
                             Spacer()
                             Button("Choose…") { choose() }
+                                .winUIAccentButton()
                         }
                         ForEach(ab.installs) { i in
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack {
-                                    Text(i.file).lineLimit(1)
+                                    Text(i.file).font(.caption).lineLimit(1)
                                     Spacer()
-                                    Text("\(Int(i.progress * 100))%").foregroundColor(.gray)
+                                    Text("\(Int(i.progress * 100))%").font(.caption).foregroundColor(.gray)
                                 }
                                 ProgressView(value: i.progress)
                                 Footnote(i.message)
                             }
                         }
                     }
-                    InspectorSection("Watchfaces") {
+                    InspectorSection("Watchfaces (\(ab.watchfaces.count))") {
                         if ab.watchfaces.isEmpty {
-                            Text(ab.loadingApps ? "Loading…" : "None").foregroundColor(.gray)
+                            Footnote(ab.loadingApps ? "Loading…" : "None")
                         }
                         ForEach(ab.watchfaces) { w in
-                            HStack {
+                            HStack(spacing: 6) {
+                                StateDot(active: w.current)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text((w.current ? "● " : "") + w.name).lineLimit(1)
+                                    Text(w.name).lineLimit(1)
                                     Footnote(w.id)
                                 }
                                 Spacer()
@@ -106,12 +127,12 @@ struct AppsTab: View {
                             }
                         }
                     }
-                    InspectorSection("Quick Apps") {
+                    InspectorSection("Quick Apps (\(ab.quickApps.count))") {
                         if ab.quickApps.isEmpty {
-                            Text(ab.loadingApps ? "Loading…" : "None").foregroundColor(.gray)
+                            Footnote(ab.loadingApps ? "Loading…" : "None")
                         }
                         ForEach(ab.quickApps) { app in
-                            HStack {
+                            HStack(spacing: 6) {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(app.name.isEmpty ? app.packageName : app.name).lineLimit(1)
                                     Footnote([app.packageName, app.version].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -126,21 +147,37 @@ struct AppsTab: View {
                     }
                     HStack {
                         Spacer()
-                        Button("Refresh") { Task { await ab.refreshApps() } }.disabled(ab.loadingApps)
+                        Button(ab.loadingApps ? "Refreshing…" : "Refresh") {
+                            Task { await ab.refreshApps() }
+                        }
+                        .disabled(ab.loadingApps)
                     }
                     .padding(.top, 8)
                 }
                 if let err = ab.lastError, ab.deviceID == device.id {
                     Text(err).font(.caption).foregroundColor(.orange).padding(.top, 10).textSelectionEnabled()
                 }
-                Toggle("Companion log", isOn: $showLog).padding(.top, 14)
+                HStack {
+                    Toggle("Companion log", isOn: $showLog)
+                    Spacer()
+                    if showLog && !ab.log.isEmpty {
+                        CopyButton(text: ab.log.suffix(300).joined(separator: "\n"), label: "Copy Log")
+                    }
+                }
+                .padding(.top, 14)
                 if showLog {
                     ScrollView {
-                        Text(ab.log.suffix(300).joined(separator: "\n"))
-                            .font(.system(size: 10, design: .monospaced))
+                        Text(ab.log.isEmpty ? "No companion log entries yet." : ab.log.suffix(300).joined(separator: "\n"))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(Color(white: 0.85))
                             .textSelectionEnabled()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
                     }
-                    .frame(height: 180)
+                    .background(Color(white: 0.08))
+                    .cornerRadius(6)
+                    .frame(height: 180.0)
+                    .padding(.top, 6)
                 }
             }
         }

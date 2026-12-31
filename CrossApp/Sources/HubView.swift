@@ -1,45 +1,100 @@
 import Foundation
 import MirageKit
+import Observation
 import SwiftCrossUI
 
-/// The main window, like the macOS Device Hub: devices on the left, the
-/// selected device in the middle, its details on the right.
+/// Shared UI toggles for the main window so app menus and toolbars stay in sync.
+@MainActor
+@Observable
+final class HubUIState {
+    var showInspector = true
+    var showConsole = false
+    var showDeviceSettings = false
+    var showBattery = false
+    var confirmErase = false
+    var confirmQuit = false
+    var shuttingDownForQuit = false
+    var allowWindowClose = false
+    var consoleHeight: Double = 290
+    var tab: InspectorTab = .info
+    var zoom: StageZoomMode = .compact
+    @ObservationIgnored var openWindowHandler: ((String) -> Void)?
+    @ObservationIgnored var importFirmwareHandler: ((Bool) -> Void)?
+}
+
+enum ShutdownOnQuitPreference {
+    static let key = "shutdownOnQuit"
+
+    static var isEnabled: Bool {
+        get {
+            if MirageLibrary.defaults.object(forKey: key) == nil { return true }
+            return MirageLibrary.defaults.bool(forKey: key)
+        }
+        set {
+            MirageLibrary.defaults.set(newValue, forKey: key)
+        }
+    }
+}
+
+/// The main window: native WinUI SplitView sidebar on the left, selected
+/// device stage + console in the middle, inspector on the right.
 struct HubView: View {
     var model: AppModel
-    @State var showInspector = true
-    @State var showConsole = false
-    @State var showDeviceSettings = false
-    @State var tab: InspectorTab = .info
-    /// Points per panel pixel; nil fits the stage.
-    @State var zoom: Double? = nil
+    var ui: HubUIState
     @Environment(\.openWindow) var openWindow
+    @Environment(\.chooseFile) var chooseFile
 
     var body: some View {
+        // Eagerly read @Observable properties used inside lazy Binding(get:) closures
+        // so SwiftCrossUI registers Observation tracking for sheet/alert presentation & dismissal.
+        let showNewDevice = model.showNewDevice
+        let showDeviceSettings = ui.showDeviceSettings
+        let showBattery = ui.showBattery
+        let confirmErase = ui.confirmErase
+        let confirmQuit = ui.confirmQuit
+        let activeAlert = model.alert
+        let zoomMode = ui.zoom
+        let consoleHeight = ui.consoleHeight
+        let activeTab = ui.tab
+
         NavigationSplitView {
-            DeviceSidebar(model: model)
-                .frame(minWidth: 240)
+            DeviceSidebar(model: model, ui: ui)
+                .frame(minWidth: 268)
         } detail: {
             if let device = model.device(model.selection) {
                 VStack(spacing: 0) {
-                    DeviceToolbar(model: model, device: device, showConsole: $showConsole,
-                                  showInspector: $showInspector, showSettings: $showDeviceSettings)
+                    DeviceToolbar(model: model, ui: ui, device: device)
                     Divider()
                     HStack(spacing: 0) {
                         VStack(spacing: 0) {
-                            StageView(model: model, device: device, zoom: $zoom)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            if showConsole {
-                                Divider()
-                                ConsolePane(model: model, device: device)
-                                    .frame(height: 280)
+                            StageView(
+                                model: model,
+                                device: device,
+                                zoom: Binding(get: { zoomMode }, set: { ui.zoom = $0 })
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if ui.showConsole {
+                                WinUIConsoleDragHandle(
+                                    height: Binding(get: { consoleHeight }, set: { ui.consoleHeight = $0 })
+                                )
+                                ConsolePane(
+                                    model: model,
+                                    device: device,
+                                    paneHeight: Binding(get: { consoleHeight }, set: { ui.consoleHeight = $0 })
+                                )
+                                .frame(height: consoleHeight)
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        if showInspector {
+                        if ui.showInspector {
                             Divider()
-                            InspectorView(model: model, device: device, tab: $tab)
-                                .frame(width: 350)
-                                .frame(maxHeight: .infinity)
+                            InspectorView(
+                                model: model,
+                                device: device,
+                                tab: Binding(get: { activeTab }, set: { ui.tab = $0 })
+                            )
+                            .frame(width: 356.0)
+                            .frame(maxHeight: .infinity)
                         }
                     }
                 }
@@ -47,64 +102,232 @@ struct HubView: View {
                 ContentUnavailableView {
                     Text("No Devices")
                 } description: {
-                    Text("Create a device from an official firmware package.")
+                    Text("Create a device from an official firmware package or browse MiWear Firmware Archives.")
                 } actions: {
-                    HStack {
+                    HStack(spacing: 8) {
                         Button("New Device…") { model.newDevice() }
+                            .winUIAccentButton()
                         Button("Browse Firmware Archives…") { openWindow(id: "archives") }
                     }
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { model.showNewDevice }, set: { model.showNewDevice = $0 })) {
+        .sheet(isPresented: Binding(get: { showNewDevice }, set: { model.showNewDevice = $0 })) {
             NewDeviceView(model: model, initialFirmware: model.newDeviceFirmware)
         }
-        .sheet(isPresented: $showDeviceSettings) {
+        .sheet(isPresented: Binding(get: { showDeviceSettings }, set: { ui.showDeviceSettings = $0 })) {
             if let device = model.device(model.selection) {
                 DeviceSettingsView(model: model, device: device)
             }
         }
-        .alert(Binding(get: { model.alert.map { $0.message.isEmpty ? $0.title : "\($0.title)\n\n\($0.message)" } },
+        .sheet(isPresented: Binding(get: { showBattery }, set: { ui.showBattery = $0 })) {
+            if let device = model.device(model.selection) {
+                BatteryControlView(model: model, device: device)
+            }
+        }
+        .alert(
+            Binding(
+                get: {
+                    guard confirmErase, let d = model.device(model.selection) else { return nil }
+                    return "Erase “\(d.name)”?\n\nAll data on the device is lost. Its identity and binding keys are preserved."
+                },
+                set: { if $0 == nil { ui.confirmErase = false } }
+            )
+        ) {
+            Button("Erase") {
+                if let id = model.selection { model.eraseDevice(id) }
+                ui.confirmErase = false
+            }
+            Button("Cancel") { ui.confirmErase = false }
+        }
+        .alert(
+            Binding(
+                get: {
+                    guard confirmQuit else { return nil }
+                    let n = model.runningCount
+                    let header = n == 1 ? "A device is running" : "\(n) devices are running"
+                    return "\(header)\n\nShut them down before quitting? Devices left running keep going in the background, and Mirage reattaches to them next time."
+                },
+                set: { if $0 == nil { ui.confirmQuit = false } }
+            )
+        ) {
+            Button("Shut Down and Quit") {
+                ui.confirmQuit = false
+                ui.shuttingDownForQuit = true
+                Task { @MainActor in
+                    defer { ui.shuttingDownForQuit = false }
+                    do {
+                        try await model.shutdownAll()
+                        ui.allowWindowClose = true
+                        exit(0)
+                    } catch {
+                        model.report(error, "Couldn’t shut down every device")
+                    }
+                }
+            }
+            Button("Keep Running") {
+                ui.confirmQuit = false
+                ui.allowWindowClose = true
+                exit(0)
+            }
+            Button("Cancel") { ui.confirmQuit = false }
+        }
+        .alert(Binding(get: { activeAlert.map { $0.message.isEmpty ? $0.title : "\($0.title)\n\n\($0.message)" } },
                        set: { if $0 == nil { model.alert = nil } })) {
             Button("OK") { model.alert = nil }
+        }
+        .onAppear {
+            ui.openWindowHandler = { id in openWindow(id: id) }
+            ui.importFirmwareHandler = { directory in
+                Task {
+                    guard let url = await chooseFile(
+                        title: directory ? "Import Unpacked Firmware Folder" : "Import Firmware Package",
+                        defaultButtonLabel: "Import",
+                        allowSelectingFiles: !directory,
+                        allowSelectingDirectories: directory
+                    ) else { return }
+                    model.importFirmware(at: url)
+                }
+            }
+        }
+        .mirageWindowClosing {
+            guard !ui.allowWindowClose,
+                  !ui.shuttingDownForQuit,
+                  ShutdownOnQuitPreference.isEnabled,
+                  model.runningCount > 0 else {
+                return false
+            }
+            ui.confirmQuit = true
+            return true
         }
     }
 }
 
 // MARK: - Sidebar
 
+enum SidebarFamilyFilter: String, CaseIterable {
+    case all = "All"
+    case band = "Bands"
+    case watch = "Watches"
+}
+
 struct DeviceSidebar: View {
     var model: AppModel
+    var ui: HubUIState
     @State var search = ""
+    @State var family: SidebarFamilyFilter = .all
+    @State var deleteTarget: VirtualDevice?
     @Environment(\.openWindow) var openWindow
+    @Environment(\.revealFile) var revealFile
 
     var body: some View {
-        let shown = model.devices.filter { d in
-            search.isEmpty || d.name.localizedCaseInsensitiveContains(search)
-                || (model.firmware(d.firmwareID)?.version.contains(search) ?? false)
+        let filtered = model.devices.filter { d in
+            let matchesSearch = search.isEmpty
+                || d.name.localizedCaseInsensitiveContains(search)
+                || (model.firmware(d.firmwareID)?.version.localizedCaseInsensitiveContains(search) ?? false)
+                || (model.profile(d.profileID)?.name.localizedCaseInsensitiveContains(search) ?? false)
+            let matchesFamily: Bool = {
+                switch family {
+                case .all: return true
+                case .band: return model.profile(d.profileID)?.family == .band
+                case .watch: return model.profile(d.profileID)?.family == .watch
+                }
+            }()
+            return matchesSearch && matchesFamily
         }
+        let ordered = filtered.filter { model.state(of: $0.id).isActive }
+            + filtered.filter { !model.state(of: $0.id).isActive }
+
+        let selectedID = model.selection
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("New Device") { model.newDevice() }
-                Button("Firmware…") { openWindow(id: "archives") }
-                Button("Profiles…") { openWindow(id: "profiles") }
+            TextField("Search devices", text: $search)
+
+            HStack(spacing: 6) {
+                Text("Devices")
+                    .font(.subheadline)
+                    .emphasized()
+                    .foregroundColor(.gray)
+                Spacer()
+                Picker(of: SidebarFamilyFilter.allCases.map(\.rawValue), selection: Binding(
+                    get: { family.rawValue },
+                    set: { title in
+                        if let title, let match = SidebarFamilyFilter(rawValue: title) {
+                            family = match
+                        }
+                    }
+                ))
+                Button("+ New") { model.newDevice() }
+                    .winUIAccentButton()
             }
-            TextField("Search", text: $search)
+
             ScrollView {
-                List(shown, selection: Binding(get: { model.selection }, set: { model.selection = $0 })) { d in
-                    DeviceRow(model: model, device: d)
+                List(ordered, selection: Binding(get: { selectedID }, set: { model.selection = $0 })) { device in
+                    DeviceRow(model: model, device: device)
+                        .mirageContextMenu(
+                            onOpen: { model.selection = device.id },
+                            items: {
+                                let active = model.state(of: device.id).isActive
+                                return [
+                                    .action(active ? "Shut Down" : "Boot") {
+                                        active ? model.shutdown(device.id) : model.boot(device.id)
+                                    },
+                                    .action("Restart", enabled: active) {
+                                        model.restart(device.id)
+                                    },
+                                    .separator,
+                                    .action("Duplicate", enabled: !active) {
+                                        model.duplicateDevice(device.id)
+                                    },
+                                    .action("Show Files") {
+                                        revealFile?(model.library.deviceDirectory(device.id))
+                                    },
+                                    .separator,
+                                    .action("Delete…", enabled: !active) {
+                                        deleteTarget = device
+                                    },
+                                ]
+                            }
+                        )
+                }
+                .mirageDoubleClick {
+                    if let id = model.selection, !model.state(of: id).isActive {
+                        model.boot(id)
+                    }
                 }
             }
             .frame(maxHeight: .infinity)
-            HStack {
-                Text("\(model.runningCount) running")
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                Spacer()
-                Button("Settings…") { openWindow(id: "settings") }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 2) {
+                WinUINavItem(glyph: "\u{E7B8}", title: "Firmware Archives") {
+                    openWindow(id: "archives")
+                }
+                WinUINavItem(glyph: "\u{E7F4}", title: "Device Profiles") {
+                    openWindow(id: "profiles")
+                }
+                WinUINavItem(glyph: "\u{E713}", title: "Settings") {
+                    openWindow(id: "settings")
+                }
             }
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .alert(
+            Binding(
+                get: {
+                    deleteTarget.map { "Delete “\($0.name)”?\n\nIts storage images, logs and pairing data are permanently deleted." }
+                },
+                set: { if $0 == nil { deleteTarget = nil } }
+            )
+        ) {
+            Button("Delete Device") {
+                if let target = deleteTarget { model.deleteDevice(target.id) }
+                deleteTarget = nil
+            }
+            Button("Cancel") { deleteTarget = nil }
+        }
     }
 }
 
@@ -116,10 +339,15 @@ struct DeviceRow: View {
         let profile = model.profile(device.profileID)
         let state = model.state(of: device.id)
         let job = model.deviceJobs[device.id]
-        HStack(spacing: 8) {
-            StateDot(active: state.isActive, busy: job != nil)
+        HStack(spacing: 9) {
+            DeviceGlyph(profile: profile, size: 30, active: state.isActive)
             VStack(alignment: .leading, spacing: 1) {
-                Text(device.name).emphasized().lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(device.name).emphasized().lineLimit(1)
+                    if state.isActive || job != nil {
+                        StateDot(active: state.isActive, busy: job != nil, paused: state == .paused)
+                    }
+                }
                 Text(job?.title ?? (state.isActive ? state.title : profile?.name ?? device.profileID))
                     .font(.caption)
                     .foregroundColor(.gray)
@@ -127,90 +355,91 @@ struct DeviceRow: View {
             }
             Spacer()
             if let job {
-                ProgressView(value: job.progress).frame(width: 60)
+                ProgressView(value: job.progress).frame(width: 56.0)
             } else if let fw = model.firmware(device.firmwareID) {
                 Text(fw.version).font(.caption).foregroundColor(.gray)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 2)
     }
 }
 
-/// A coloured dot for a device's power state.
-struct StateDot: View {
-    let active: Bool
-    var busy = false
-
-    var body: some View {
-        (busy ? Color.orange : active ? Color.green : Color.gray.opacity(0.5))
-            .frame(width: 9, height: 9)
-            .cornerRadius(5)
-    }
-}
-
-// MARK: - Device toolbar
+// MARK: - Device Toolbar
 
 struct DeviceToolbar: View {
     @Environment(\.openWindow) var openWindow
-    var model: AppModel
-    let device: VirtualDevice
-    @Binding var showConsole: Bool
-    @Binding var showInspector: Bool
-    @Binding var showSettings: Bool
-    @State var confirmErase = false
     @Environment(\.revealFile) var revealFile
+    var model: AppModel
+    var ui: HubUIState
+    let device: VirtualDevice
 
     var body: some View {
         let session = model.session(device.id)
         let active = session.state.isActive
-        let profile = model.profile(device.profileID)
+        let battery = session.battery ?? device.options.battery ?? BatteryState()
+        let showConsole = ui.showConsole
+        let showInspector = ui.showInspector
+
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(device.name).font(.headline)
-                Text(model.firmware(device.firmwareID).map { "HyperOS \($0.version) · \(session.state.title)" } ?? session.state.title)
+                Text(device.name).font(.headline).lineLimit(1)
+                Text(model.firmware(device.firmwareID).map { "HyperOS \($0.version)" } ?? "Missing firmware")
                     .font(.caption)
                     .foregroundColor(.gray)
             }
+
             Spacer()
+
+            Button("\(battery.level)%\(battery.charging ? " ⚡" : "")") {
+                ui.showBattery = true
+            }
+            .help("Battery: \(battery.level)%\(battery.charging ? ", charging" : "")")
+
+            Button("Screenshot") { screenshot(session) }
+                .disabled(!active)
+                .help("Save screenshot to Desktop")
+
+            Divider().frame(height: 18.0)
+
             if active {
                 Button("Shut Down") { model.shutdown(device.id) }
                     .disabled(session.state == .stopping)
             } else {
                 Button("Boot") { model.boot(device.id) }
+                    .winUIAccentButton()
                     .disabled(model.deviceJobs[device.id] != nil)
             }
-            Button(session.state == .paused ? "Resume" : "Pause") {
-                Task { session.state == .paused ? await session.resume() : await session.pause() }
-            }
-            .disabled(session.state != .running && session.state != .paused)
+
             Menu("More") {
                 Button("Restart") { model.restart(device.id) }.disabled(!active)
+                if session.state == .paused {
+                    Button("Resume") { Task { await session.resume() } }
+                } else {
+                    Button("Pause") { Task { await session.pause() } }
+                        .disabled(session.state != .running)
+                }
                 Button("Force Quit") { model.forceQuit(device.id) }.disabled(!active)
                 Divider()
-                Button("Save Screenshot") { screenshot(session) }.disabled(!active)
+                Button("Copy QEMU Command Line") {
+                    if let cmd = session.commandLine { PlatformClipboard.copy(cmd) }
+                }
+                .disabled(session.commandLine == nil)
                 Button("Show Logs") { revealFile?(model.library.paths(for: device).logs) }
                 Divider()
-                Button("Erase All Content and Settings…") { confirmErase = true }.disabled(active)
+                Button("Erase All Content and Settings…") { ui.confirmErase = true }.disabled(active)
             }
-            if let profile {
-                ForEach(profile.buttons) { button in
-                    Button(button.title) { Task { await session.press(button.qcode) } }
-                        .disabled(session.state != .running)
-                        .help("Press \(button.title)")
-                }
-            }
-            Divider().frame(height: 20)
-            Button("Settings") { showSettings = true }
-            Button(showConsole ? "Hide Console" : "Console") { showConsole.toggle() }
+
+            Divider().frame(height: 18.0)
+
+            Button("Settings") { ui.showDeviceSettings = true }
+            Toggle("Console", isOn: Binding(get: { showConsole }, set: { ui.showConsole = $0 }))
+                .toggleStyle(.button)
             Button("Files") { openWindow(id: "files") }
-            Button(showInspector ? "Hide Inspector" : "Inspector") { showInspector.toggle() }
+            Toggle("Inspector", isOn: Binding(get: { showInspector }, set: { ui.showInspector = $0 }))
+                .toggleStyle(.button)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .alert("Erase “\(device.name)”?", isPresented: $confirmErase) {
-            Button("Erase") { model.eraseDevice(device.id) }
-            Button("Cancel") {}
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
     }
 
     private func screenshot(_ session: DeviceSession) {
