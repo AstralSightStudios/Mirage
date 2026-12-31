@@ -88,11 +88,14 @@ public enum HostProcess {
     static func processSnapshots() throws -> [ProcessSnapshot] {
         #if canImport(Darwin)
         let pids = try processIDs()
-        let currentUID = geteuid()
         var snapshots = [ProcessSnapshot]()
         snapshots.reserveCapacity(pids.count)
 
         for pid in pids where pid > 0 {
+            // Skip exited processes (ESRCH) and processes owned by other users
+            // (EPERM, e.g. root qemu-ga guest agent on macOS CI VMs) whose
+            // KERN_PROCARGS2 argv cannot be read by an unprivileged user.
+            if kill(pid, 0) != 0 { continue }
             let reportedName = processName(pid)
             let executable = executablePath(pid)
             guard let name = reportedName ?? executable.map({ URL(fileURLWithPath: $0).lastPathComponent }) else {
@@ -104,13 +107,18 @@ public enum HostProcess {
             let isQEMU = isQEMUIdentifier(name) || executable.map(isQEMUIdentifier) == true
             let isInterpreter = isScriptInterpreter(name) ||
                 executable.map(isScriptInterpreter) == true
-            let needsArguments = isQEMU || (isInterpreter && processUID(pid) == currentUID)
+            let needsArguments = isQEMU || isInterpreter
             let arguments: [String]
             if needsArguments {
                 do {
                     arguments = try processArguments(pid)
-                } catch ProcessArgumentsError.permissionDenied where !isQEMU {
-                    arguments = []
+                } catch ProcessArgumentsError.permissionDenied {
+                    if !isQEMU {
+                        arguments = []
+                    } else {
+                        if !processMayStillExist(pid) { continue }
+                        throw MirageError.process("Cannot read complete argv for process \(pid)")
+                    }
                 } catch {
                     if !processMayStillExist(pid) { continue }
                     throw error
@@ -172,14 +180,6 @@ public enum HostProcess {
 
     private enum ProcessArgumentsError: Error {
         case permissionDenied
-    }
-
-    private static func processUID(_ pid: Int32) -> uid_t? {
-        var info = proc_bsdinfo()
-        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        let copied = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
-        guard copied == expectedSize else { return nil }
-        return info.pbi_uid
     }
 
     private static func processArguments(_ pid: Int32) throws -> [String] {

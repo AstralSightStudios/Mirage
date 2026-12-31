@@ -88,6 +88,9 @@ private final class LocalEndpointServer: @unchecked Sendable {
         DispatchQueue.global().async { [self] in
             let acceptedClient = Darwin.accept(listeningSocket, nil, nil)
             guard acceptedClient >= 0 else { return }
+            var on: Int32 = 1
+            _ = setsockopt(acceptedClient, SOL_SOCKET, SO_NOSIGPIPE, &on,
+                           socklen_t(MemoryLayout<Int32>.size))
             lock.lock()
             client = acceptedClient
             lock.unlock()
