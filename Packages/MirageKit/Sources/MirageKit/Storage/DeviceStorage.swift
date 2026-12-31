@@ -182,7 +182,7 @@ public struct DeviceStorage: Sendable {
             throw MirageError.invalid("Storage verification image lengths do not match the profile")
         }
 
-        #if canImport(Darwin) || os(Windows)
+        #if canImport(Darwin) || canImport(Glibc) || os(Windows)
         var descriptors: [Int32] = []
         defer { descriptors.forEach { Self.closeVerifiedReadOnly($0) } }
         var present: [ImageFile.Role: (Int32, Int64)] = [:]
@@ -238,7 +238,7 @@ public struct DeviceStorage: Sendable {
         try RuntimeOwnerGate.requireInactive(library: library, device: context.device,
                                              whileHolding: context.deviceLock)
 
-        #if canImport(Darwin) || os(Windows)
+        #if canImport(Darwin) || canImport(Glibc) || os(Windows)
         let paths = library.paths(for: context.device)
         let configured = roles(in: context.profile).map { role -> (ImageFile.Role, URL) in
             let url: URL
@@ -311,9 +311,9 @@ public struct DeviceStorage: Sendable {
         #endif
     }
 
-    #if canImport(Darwin) || os(Windows)
+    #if canImport(Darwin) || canImport(Glibc) || os(Windows)
     private static func requireDisabledImageMissing(at url: URL, role: ImageFile.Role) throws {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || canImport(Glibc)
         var stale = stat()
         if lstat(url.path, &stale) == 0 || errno != ENOENT {
             throw MirageError.invalid("Unexpected image exists for disabled storage role \(role.rawValue)")
@@ -328,8 +328,12 @@ public struct DeviceStorage: Sendable {
     private static func openVerifiedReadOnly(
         at url: URL, title: String, operation: String
     ) throws -> (descriptor: Int32, size: Int64, allocated: Int64)? {
+        #if canImport(Darwin) || canImport(Glibc)
         #if canImport(Darwin)
         let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        #else
+        let descriptor = Glibc.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        #endif
         if descriptor < 0 {
             if errno == ENOENT { return nil }
             throw MirageError.io("Cannot safely \(operation) \(title): \(String(cString: strerror(errno)))")
@@ -341,7 +345,7 @@ public struct DeviceStorage: Sendable {
               opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
               (opened.st_mode & S_IFMT) == S_IFREG,
               opened.st_size >= 0 else {
-            Darwin.close(descriptor)
+            closeVerifiedReadOnly(descriptor)
             throw MirageError.io("Storage image path changed or is not a regular file")
         }
         return (descriptor, Int64(opened.st_size), Int64(opened.st_blocks) * 512)
@@ -360,6 +364,8 @@ public struct DeviceStorage: Sendable {
     private static func closeVerifiedReadOnly(_ descriptor: Int32) {
         #if canImport(Darwin)
         Darwin.close(descriptor)
+        #elseif canImport(Glibc)
+        Glibc.close(descriptor)
         #else
         MirageFileIO.close(descriptor)
         #endif
@@ -383,7 +389,7 @@ public struct DeviceStorage: Sendable {
         case .nand: url = paths.nand
         case .emmc: url = paths.emmc
         }
-        #if canImport(Darwin) || os(Windows)
+        #if canImport(Darwin) || canImport(Glibc) || os(Windows)
         guard let opened = try Self.openVerifiedReadOnly(at: url, title: role.title, operation: "open") else {
             throw MirageError.notFound("\(role.title) image is missing or cannot be opened safely")
         }

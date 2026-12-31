@@ -185,7 +185,7 @@ public enum DeviceFiles {
         guard let volume = volumes.first(where: { $0.name == volumeName || $0.mountPoint == volumeName }) else {
             throw MirageError.notFound("Offline volume \(volumeName) no longer exists")
         }
-        #if canImport(Darwin) || os(Windows)
+        #if canImport(Darwin) || canImport(Glibc) || os(Windows)
         let role = try imageRole(for: volume, paths: library.paths(for: context.device))
         try ManagedImageTransaction.update(
             library: library, device: context.device, role: role,
@@ -330,7 +330,7 @@ public enum DeviceFiles {
         mutation: OfflineGuestFileSystem.Mutation,
         afterMutation: (Int32) throws -> Void
     ) async throws -> GuestFileSystem {
-        #if canImport(Darwin) || os(Windows)
+        #if canImport(Darwin) || canImport(Glibc) || os(Windows)
         let role = try imageRole(for: volume, paths: library.paths(for: device))
         try await ManagedImageTransaction.updateResultAsync(
             library: library, device: device, role: role,
@@ -370,12 +370,17 @@ public enum DeviceFiles {
         return role
     }
 
-    #if canImport(Darwin) || os(Windows)
+    #if canImport(Darwin) || canImport(Glibc) || os(Windows)
     private static func duplicateImageHandle(_ descriptor: Int32) throws -> FileHandle {
         #if os(Windows)
         let duplicate = try MirageFileIO.duplicate(descriptor)
-        #else
+        #elseif canImport(Darwin)
         let duplicate = Darwin.dup(descriptor)
+        guard duplicate >= 0 else {
+            throw MirageError.io("Cannot duplicate managed image descriptor: \(String(cString: strerror(errno)))")
+        }
+        #else
+        let duplicate = Glibc.dup(descriptor)
         guard duplicate >= 0 else {
             throw MirageError.io("Cannot duplicate managed image descriptor: \(String(cString: strerror(errno)))")
         }
@@ -421,8 +426,13 @@ public enum DeviceFiles {
     }
 
     private static func openManagedImage(_ url: URL, writable: Bool = false) throws -> FileHandle? {
+        #if canImport(Darwin) || canImport(Glibc)
+        let flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC
         #if canImport(Darwin)
-        let descriptor = Darwin.open(url.path, (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC)
+        let descriptor = Darwin.open(url.path, flags)
+        #else
+        let descriptor = Glibc.open(url.path, flags)
+        #endif
         if descriptor < 0 {
             if errno == ENOENT {
                 var named = stat()
@@ -435,7 +445,11 @@ public enum DeviceFiles {
         guard fstat(descriptor, &opened) == 0, lstat(url.path, &named) == 0,
               opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
               (opened.st_mode & S_IFMT) == S_IFREG else {
+            #if canImport(Darwin)
             Darwin.close(descriptor)
+            #else
+            Glibc.close(descriptor)
+            #endif
             throw MirageError.io("Managed image path changed or is not a regular file")
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

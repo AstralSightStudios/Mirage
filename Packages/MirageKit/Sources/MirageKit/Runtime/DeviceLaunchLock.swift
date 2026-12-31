@@ -4,11 +4,13 @@ import Darwin
 
 @_silgen_name("flock")
 private func mirageFlock(_ descriptor: Int32, _ operation: Int32) -> Int32
+#elseif canImport(Glibc)
+import Glibc
 #elseif os(Windows)
 import WinSDK
 #endif
 
-#if canImport(Darwin) || os(Windows)
+#if canImport(Darwin) || canImport(Glibc) || os(Windows)
 private func lockPathKey(_ path: String) -> String {
     #if os(Windows)
     path.lowercased()
@@ -340,6 +342,99 @@ private final class StableLaunchFileLock {
 
     private static func sameInode(_ lhs: stat, _ rhs: stat) -> Bool {
         lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+    }
+
+    private static func posixError(_ operation: String) -> MirageError {
+        MirageError.io("\(operation): \(String(cString: strerror(errno)))")
+    }
+}
+#elseif canImport(Glibc)
+private final class StableLaunchFileLock {
+    private let stateLock = NSLock()
+    let fileDescriptor: Int32
+    let path: String
+    private let fileDevice: dev_t
+    private let fileInode: ino_t
+    private var released = false
+
+    init(directory: URL, fileName: String) throws {
+        let canonical = try Self.validateDirectory(directory)
+        guard !fileName.isEmpty, !fileName.contains("/"), fileName != ".", fileName != ".." else {
+            throw MirageError.invalid("Launch lock filename must be a single path component")
+        }
+        let lockPath = canonical.appendingPathComponent(fileName).path
+        let fd = Glibc.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else {
+            throw Self.posixError("open launch lock file")
+        }
+        do {
+            var openedFile = stat()
+            var namedFile = stat()
+            guard fstat(fd, &openedFile) == 0,
+                  lstat(lockPath, &namedFile) == 0,
+                  openedFile.st_dev == namedFile.st_dev,
+                  openedFile.st_ino == namedFile.st_ino,
+                  (openedFile.st_mode & S_IFMT) == S_IFREG,
+                  openedFile.st_uid == geteuid(),
+                  openedFile.st_mode & mode_t(0o022) == 0 else {
+                throw MirageError.io("Launch lock must be a private, user-owned regular file")
+            }
+            guard Glibc.flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                throw Self.posixError("acquire launch lock")
+            }
+            guard lstat(lockPath, &namedFile) == 0,
+                  openedFile.st_dev == namedFile.st_dev,
+                  openedFile.st_ino == namedFile.st_ino else {
+                throw MirageError.io("Launch lock pathname changed during acquisition")
+            }
+            fileDescriptor = fd
+            path = lockPath
+            fileDevice = openedFile.st_dev
+            fileInode = openedFile.st_ino
+        } catch {
+            Glibc.close(fd)
+            throw error
+        }
+    }
+
+    fileprivate static func validateDirectory(_ directory: URL) throws -> URL {
+        let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonical.isFileURL, canonical.path.hasPrefix("/") else {
+            throw MirageError.invalid("Launch lock directory must be an absolute file URL")
+        }
+        var openedPath = stat()
+        guard lstat(canonical.path, &openedPath) == 0,
+              (openedPath.st_mode & S_IFMT) == S_IFDIR else {
+            throw posixError("validate canonical launch lock directory")
+        }
+        return canonical
+    }
+
+    func assertHeld() throws {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !released else { throw MirageError.invalid("Launch lock token has been released") }
+        var openedFile = stat()
+        var namedFile = stat()
+        guard fstat(fileDescriptor, &openedFile) == 0,
+              lstat(path, &namedFile) == 0,
+              openedFile.st_dev == namedFile.st_dev, openedFile.st_ino == namedFile.st_ino,
+              openedFile.st_dev == fileDevice, openedFile.st_ino == fileInode,
+              (namedFile.st_mode & S_IFMT) == S_IFREG,
+              namedFile.st_uid == geteuid(), namedFile.st_mode & mode_t(0o022) == 0 else {
+            throw MirageError.io("Launch lock pathname or inode no longer matches its token")
+        }
+    }
+
+    func release() {
+        stateLock.lock()
+        guard !released else {
+            stateLock.unlock()
+            return
+        }
+        released = true
+        Glibc.close(fileDescriptor)
+        stateLock.unlock()
     }
 
     private static func posixError(_ operation: String) -> MirageError {

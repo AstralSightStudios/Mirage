@@ -9,6 +9,7 @@
 ### 设备 Profile
 - 内置的预设 Profile：
   - **Xiaomi Watch S5**
+  - **REDMI Watch 6**
   - **Xiaomi Smart Band 9**
   - **Xiaomi Smart Band 10**
   - **Xiaomi Smart Band 11**
@@ -27,8 +28,9 @@
 ### 快速开始
 1. **初始化并拉取 Git 子模块**：
    ```bash
-   git submodule update --init --recursive
+   git submodule update --init
    ```
+   （构建不需要递归拉取 `External/qemu-miwear` 内部的嵌套 `roms/*` 子模块；在 Windows 上使用 `--recursive` 可能会因 `edk2` 路径过长导致检出失败。）
 
 2. **编译 QEMU 模拟核心**：
    ```bash
@@ -62,6 +64,14 @@
 .\Scripts\build-companion-core.ps1
 .\Scripts\build-windows.ps1 -c release
 ```
+
+如需同步编译最新版 QEMU，可在 MSYS2 UCRT64 环境中运行：
+
+```bash
+Scripts/build-qemu-windows.sh "$PWD/.build/windows/qemu"
+```
+
+打包分发时可将 `.build/windows/qemu` 放到 `Mirage.exe` 同级的 `qemu/` 目录（同时附带 Swift 运行时 DLL、`*.resources` 目录和 `WindowsAppRuntimeInstaller.exe`）。
 
 companion core 使用同级 `AstroBox-NG` 的组件源码，路径见 `AstroBoxBridge/Cargo.toml`。
 

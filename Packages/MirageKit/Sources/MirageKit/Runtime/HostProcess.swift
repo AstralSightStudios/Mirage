@@ -126,7 +126,7 @@ public enum HostProcess {
                                              workingDirectory: workingDirectory))
         }
         return snapshots
-        #elseif os(Windows)
+        #elseif os(Windows) || canImport(Glibc)
         return []
         #else
         throw MirageError.invalid("Process snapshots are unavailable on this platform")

@@ -1293,7 +1293,7 @@ enum RuntimeOwnerCleanup {
         if record != nil { try removeRuntimeRecord(paths.runtimeFile, pid: pid, launchID: launchID) }
         let runtimeDirectory = paths.runtime
         _ = runtimeDirectory.path.withCString { Darwin.rmdir($0) }
-        #elseif os(Windows)
+        #elseif os(Windows) || canImport(Glibc)
         try launchLock.assertHeld(library: library, deviceID: deviceID)
         guard !HostProcess.isAlive(pid) else {
             throw MirageError.process("QEMU pid \(pid) is still alive; preserving its runtime owner")
@@ -1305,6 +1305,18 @@ enum RuntimeOwnerCleanup {
             guard record.pid == pid, record.launchID == launchID else {
                 throw MirageError.invalid("Runtime owner changed; refusing to clean another launch")
             }
+            #if canImport(Glibc)
+            let endpoints = [record.endpoints.qmp, record.endpoints.qmpAux, record.endpoints.vnc,
+                             record.endpoints.console, record.endpoints.gdb]
+            for endpoint in endpoints {
+                if case .unix(let path) = endpoint {
+                    var info = stat()
+                    if lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFSOCK {
+                        _ = unlink(path)
+                    }
+                }
+            }
+            #endif
             try? FileManager.default.removeItem(at: paths.runtimeFile)
         } else if expectedEndpoints == nil {
             throw MirageError.invalid("Runtime owner record is missing; refusing unscoped cleanup")

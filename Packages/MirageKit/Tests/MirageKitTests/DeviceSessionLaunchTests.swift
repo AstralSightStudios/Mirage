@@ -473,12 +473,18 @@ private struct LaunchFixture {
             .appendingPathComponent("\(fixture.profile.id).json")) == profileMetadata)
     }
 
+    #if os(Windows)
+    let endpoints = DeviceEndpoints(
+        qmp: .tcp(6101), qmpAux: .tcp(6102), vnc: .tcp(5900),
+        console: .tcp(6103), gdb: .tcp(6104))
+    #else
     let endpoints = DeviceEndpoints(
         qmp: .unix(paths.runtime.appendingPathComponent("missing-qmp.sock").path),
         qmpAux: .unix(paths.runtime.appendingPathComponent("missing-qmp-aux.sock").path),
         vnc: .unix(paths.runtime.appendingPathComponent("missing-vnc.sock").path),
         console: .unix(paths.runtime.appendingPathComponent("missing-console.sock").path),
         gdb: .unix(paths.runtime.appendingPathComponent("missing-gdb.sock").path))
+    #endif
     let live = RuntimeRecord(pid: getpid(), qemu: HostProcess.executablePath(getpid()) ?? "/usr/bin/true",
                               startedAt: Date(), bluetoothPort: nil, shell: false,
                               commandLine: "live fixture", endpoints: endpoints, launchID: UUID())
@@ -538,7 +544,9 @@ private struct LaunchFixture {
 private func makeFakeQEMU(_ fixture: LaunchFixture, fileName: String, script: String) throws -> URL {
     let url = fixture.root.appendingPathComponent(fileName)
     try Data(script.utf8).write(to: url)
+    #if !os(Windows)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    #endif
     return url
 }
 
@@ -1095,8 +1103,13 @@ private func assertRuntimeSocket(_ url: URL) {
     let metadata = try Data(contentsOf: paths.root.appendingPathComponent("device.json"))
     let profileMetadata = try Data(contentsOf: fixture.library.profilesDirectory
         .appendingPathComponent("\(fixture.profile.id).json"))
+    #if os(Windows)
+    let fake = try makeFakeQEMU(fixture, fileName: "fake-qemu-bind-failure.cmd",
+                                script: "@echo bind: Address already in use 1>&2\r\n@exit /b 1\r\n")
+    #else
     let fake = try makeFakeQEMU(fixture, fileName: "fake-qemu-bind-failure",
                                 script: "#!/bin/sh\nprintf 'bind: Address already in use\\n' >&2\nexit 1\n")
+    #endif
     let session = DeviceSession(deviceID: prepared.device.id, library: fixture.library)
     var rejected = false
     var launchFailure: String?
@@ -1128,8 +1141,13 @@ private func assertRuntimeSocket(_ url: URL) {
     let prepared = try fixture.persistVerifiedSensorStorage()
     let paths = fixture.library.paths(for: prepared.device)
     let metadata = try Data(contentsOf: paths.root.appendingPathComponent("device.json"))
+    #if os(Windows)
+    let fake = try makeFakeQEMU(fixture, fileName: "fake-qemu-no-endpoints.cmd",
+                                script: "@ping -n 2 127.0.0.1 >nul\r\n@exit /b 1\r\n")
+    #else
     let fake = try makeFakeQEMU(fixture, fileName: "fake-qemu-no-endpoints",
                                 script: "#!/bin/sh\nexec /bin/sleep 0.25\n")
+    #endif
     let session = DeviceSession(deviceID: prepared.device.id, library: fixture.library)
     var rejected = false
     do {
@@ -1202,6 +1220,12 @@ private func assertRuntimeSocket(_ url: URL) {
     let fixture = try LaunchFixture()
     defer { fixture.close() }
     let paths = fixture.library.paths(for: fixture.device)
+    #if os(Windows)
+    let endpointSets = [
+        DeviceEndpoints(qmp: .tcp(6101), qmpAux: .tcp(6102), vnc: .tcp(5907),
+                        console: .tcp(6103), gdb: .tcp(6104)),
+    ]
+    #else
     let endpointSets = [
         DeviceEndpoints(qmp: .unix("/run/test/qmp.sock"), qmpAux: .unix("/run/test/qmp-aux.sock"),
                         vnc: .unix("/run/test/vnc.sock"), console: .unix("/run/test/console.sock"),
@@ -1209,6 +1233,7 @@ private func assertRuntimeSocket(_ url: URL) {
         DeviceEndpoints(qmp: .tcp(6101), qmpAux: .tcp(6102), vnc: .tcp(5907),
                         console: .tcp(6103), gdb: .tcp(6104)),
     ]
+    #endif
 
     for endpoints in endpointSets {
         let plan = try fixture.launchPlan(endpoints: endpoints)

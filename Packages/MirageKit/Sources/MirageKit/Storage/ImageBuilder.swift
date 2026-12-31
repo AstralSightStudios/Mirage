@@ -1991,7 +1991,7 @@ private enum StandaloneImageAccess {
         return String(cString: buffer)
     }
 }
-#elseif os(Windows)
+#elseif os(Windows) || canImport(Glibc)
 enum ManagedImageTransaction {
     static func withRead<T>(library: MirageLibrary, device: VirtualDevice,
                             role: DeviceStorage.ImageFile.Role,
@@ -2001,11 +2001,11 @@ enum ManagedImageTransaction {
         try validateAuthority(library: library, device: device,
                               deviceLock: deviceLock, profileLock: profileLock)
         let url = imageURL(library: library, deviceID: device.id, role: role)
-        guard let descriptor = try MirageFileIO.openReadOnly(url) else {
+        guard let descriptor = try openReadOnly(url) else {
             throw MirageError.notFound("Managed \(role.title) image is missing")
         }
-        defer { MirageFileIO.close(descriptor) }
-        let fileSize = try MirageFileIO.size(of: descriptor)
+        defer { closeDescriptor(descriptor) }
+        let fileSize = try size(of: descriptor)
         return try body(descriptor, fileSize)
     }
 
@@ -2024,22 +2024,22 @@ enum ManagedImageTransaction {
             throw MirageError.invalid("Managed \(role.title) image already exists")
         }
         let stageURL = dir.appendingPathComponent(".\(imageName(role)).stage-\(Foundation.UUID().uuidString.lowercased())")
-        let stageFD = try MirageFileIO.openReadWrite(stageURL, createNew: true)
+        let stageFD = try openReadWrite(stageURL, createNew: true)
         var closed = false
         var published = false
         defer {
-            if !closed { MirageFileIO.close(stageFD) }
+            if !closed { closeDescriptor(stageFD) }
             if !published { try? FileManager.default.removeItem(at: stageURL) }
         }
         try body(stageFD)
-        let actualSize = try MirageFileIO.size(of: stageFD)
+        let actualSize = try size(of: stageFD)
         guard actualSize == expectedSize else {
             throw MirageError.invalid("Staged \(role.title) image has an unexpected size")
         }
-        try MirageFileIO.sync(stageFD)
-        MirageFileIO.close(stageFD)
+        try syncDescriptor(stageFD)
+        closeDescriptor(stageFD)
         closed = true
-        try MirageFileIO.replaceFile(stageURL, destination: finalURL, allowOverwrite: false)
+        try publishFile(stageURL, destination: finalURL, allowOverwrite: false)
         published = true
     }
 
@@ -2112,16 +2112,16 @@ enum ManagedImageTransaction {
             let dir = library.deviceDirectory(device.id)
             try ensureDeviceDirectory(dir)
             let finalURL = dir.appendingPathComponent(imageName(role))
-            guard let origFD = try MirageFileIO.openReadOnly(finalURL) else {
+            guard let origFD = try openReadOnly(finalURL) else {
                 throw MirageError.notFound("Managed \(role.title) image is missing")
             }
-            let originalSize = try MirageFileIO.size(of: origFD)
-            MirageFileIO.close(origFD)
+            let originalSize = try size(of: origFD)
+            closeDescriptor(origFD)
 
             let stageURL = dir.appendingPathComponent(".\(imageName(role)).stage-\(Foundation.UUID().uuidString.lowercased())")
-            try MirageFileIO.copyFileExclusive(finalURL, destination: stageURL)
+            try copyExclusive(finalURL, destination: stageURL)
             do {
-                let stageFD = try MirageFileIO.openReadWrite(stageURL, createNew: false)
+                let stageFD = try openReadWrite(stageURL, createNew: false)
                 return StagedUpdate(role: role, finalURL: finalURL, stageURL: stageURL,
                                     originalSize: originalSize, descriptor: stageFD)
             } catch {
@@ -2131,23 +2131,23 @@ enum ManagedImageTransaction {
         }
 
         func publish(expectedSize: Int64?) throws {
-            let actualSize = try MirageFileIO.size(of: descriptor)
+            let actualSize = try size(of: descriptor)
             let requiredSize = expectedSize ?? originalSize
             guard requiredSize >= 0, actualSize == requiredSize else {
                 throw MirageError.io("Staged \(role.title) image has an unexpected size")
             }
-            try MirageFileIO.sync(descriptor)
+            try syncDescriptor(descriptor)
             if !descriptorClosed {
-                MirageFileIO.close(descriptor)
+                closeDescriptor(descriptor)
                 descriptorClosed = true
             }
-            try MirageFileIO.replaceFile(stageURL, destination: finalURL, allowOverwrite: true)
+            try publishFile(stageURL, destination: finalURL, allowOverwrite: true)
             published = true
         }
 
         func close() {
             if !descriptorClosed {
-                MirageFileIO.close(descriptor)
+                closeDescriptor(descriptor)
                 descriptorClosed = true
             }
             if !published {
@@ -2184,7 +2184,17 @@ enum ManagedImageTransaction {
     }
 
     static func size(of descriptor: Int32) throws -> Int64 {
-        try MirageFileIO.size(of: descriptor)
+        #if os(Windows)
+        return try MirageFileIO.size(of: descriptor)
+        #else
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else {
+            throw MirageError.io("Managed image descriptor is not a regular file")
+        }
+        return Int64(info.st_size)
+        #endif
     }
 
     static func writeAll(_ descriptor: Int32, data: Data, offset: Int64) throws {
@@ -2200,6 +2210,84 @@ enum ManagedImageTransaction {
             try MirageFileIO.writeAll(destination, data: chunk, offset: offset)
             offset += Int64(chunk.count)
         }
+    }
+
+    private static func openReadOnly(_ url: URL) throws -> Int32? {
+        #if os(Windows)
+        return try MirageFileIO.openReadOnly(url)
+        #else
+        let fd = Glibc.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw MirageError.io("Cannot open managed image \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            Glibc.close(fd)
+            throw MirageError.io("Managed image path is not a regular file")
+        }
+        return fd
+        #endif
+    }
+
+    private static func openReadWrite(_ url: URL, createNew: Bool) throws -> Int32 {
+        #if os(Windows)
+        return try MirageFileIO.openReadWrite(url, createNew: createNew)
+        #else
+        let flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | (createNew ? (O_CREAT | O_EXCL) : 0)
+        let fd = createNew ? Glibc.open(url.path, flags, mode_t(0o600)) : Glibc.open(url.path, flags)
+        guard fd >= 0 else {
+            throw MirageError.io("Cannot open staged image \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            Glibc.close(fd)
+            throw MirageError.io("Staged image path is not a regular file")
+        }
+        return fd
+        #endif
+    }
+
+    private static func syncDescriptor(_ descriptor: Int32) throws {
+        #if os(Windows)
+        try MirageFileIO.sync(descriptor)
+        #else
+        guard fsync(descriptor) == 0 else {
+            throw MirageError.io("Cannot synchronize staged image: \(String(cString: strerror(errno)))")
+        }
+        #endif
+    }
+
+    private static func closeDescriptor(_ descriptor: Int32) {
+        #if os(Windows)
+        MirageFileIO.close(descriptor)
+        #else
+        _ = Glibc.close(descriptor)
+        #endif
+    }
+
+    private static func publishFile(_ source: URL, destination: URL, allowOverwrite: Bool) throws {
+        #if os(Windows)
+        try MirageFileIO.replaceFile(source, destination: destination, allowOverwrite: allowOverwrite)
+        #else
+        if !allowOverwrite, FileManager.default.fileExists(atPath: destination.path) {
+            throw MirageError.io("Managed image already exists at \(destination.lastPathComponent)")
+        }
+        guard rename(source.path, destination.path) == 0 else {
+            throw MirageError.io("Cannot publish \(destination.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        #endif
+    }
+
+    private static func copyExclusive(_ source: URL, destination: URL) throws {
+        #if os(Windows)
+        try MirageFileIO.copyFileExclusive(source, destination: destination)
+        #else
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw MirageError.io("Staged path already exists: \(destination.lastPathComponent)")
+        }
+        try FileManager.default.copyItem(at: source, to: destination)
+        #endif
     }
 
     private static func validateAuthority(library: MirageLibrary, device: VirtualDevice,
