@@ -13,6 +13,7 @@ final class HubUIState {
     var showBattery = false
     var confirmErase = false
     var confirmQuit = false
+    var deleteTarget: VirtualDevice?
     var shuttingDownForQuit = false
     var allowWindowClose = false
     var consoleHeight: Double = 290
@@ -52,6 +53,7 @@ struct HubView: View {
         let showBattery = ui.showBattery
         let confirmErase = ui.confirmErase
         let confirmQuit = ui.confirmQuit
+        let pendingDelete = ui.deleteTarget
         let activeAlert = model.alert
         let zoomMode = ui.zoom
         let consoleHeight = ui.consoleHeight
@@ -172,6 +174,20 @@ struct HubView: View {
             }
             Button("Cancel") { ui.confirmQuit = false }
         }
+        .alert(
+            Binding(
+                get: {
+                    pendingDelete.map { "Delete “\($0.name)”?\n\nIts storage images, logs and pairing data are permanently deleted." }
+                },
+                set: { if $0 == nil { ui.deleteTarget = nil } }
+            )
+        ) {
+            Button("Delete Device") {
+                if let target = pendingDelete { model.deleteDevice(target.id) }
+                ui.deleteTarget = nil
+            }
+            Button("Cancel") { ui.deleteTarget = nil }
+        }
         .alert(Binding(get: { activeAlert.map { $0.message.isEmpty ? $0.title : "\($0.title)\n\n\($0.message)" } },
                        set: { if $0 == nil { model.alert = nil } })) {
             Button("OK") { model.alert = nil }
@@ -216,7 +232,6 @@ struct DeviceSidebar: View {
     var ui: HubUIState
     @State var search = ""
     @State var family: SidebarFamilyFilter = .all
-    @State var deleteTarget: VirtualDevice?
     @Environment(\.openWindow) var openWindow
     @Environment(\.revealFile) var revealFile
 
@@ -283,7 +298,7 @@ struct DeviceSidebar: View {
                                     },
                                     .separator,
                                     .action("Delete…", enabled: !active) {
-                                        deleteTarget = device
+                                        ui.deleteTarget = device
                                     },
                                 ]
                             }
@@ -314,20 +329,6 @@ struct DeviceSidebar: View {
         .padding(.horizontal, 10)
         .padding(.top, 6)
         .padding(.bottom, 8)
-        .alert(
-            Binding(
-                get: {
-                    deleteTarget.map { "Delete “\($0.name)”?\n\nIts storage images, logs and pairing data are permanently deleted." }
-                },
-                set: { if $0 == nil { deleteTarget = nil } }
-            )
-        ) {
-            Button("Delete Device") {
-                if let target = deleteTarget { model.deleteDevice(target.id) }
-                deleteTarget = nil
-            }
-            Button("Cancel") { deleteTarget = nil }
-        }
     }
 }
 

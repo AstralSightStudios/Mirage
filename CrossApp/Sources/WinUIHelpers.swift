@@ -380,7 +380,7 @@ private struct ContextMenuWrapper<Content: View>: View {
                             item.text = title
                             item.isEnabled = enabled
                             item.click.addHandler { _, _ in
-                                MainActor.assumeIsolated { handler() }
+                                Task { @MainActor in handler() }
                             }
                             flyout.items.append(item)
                         case .separator:

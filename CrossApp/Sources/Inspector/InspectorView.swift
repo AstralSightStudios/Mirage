@@ -48,6 +48,7 @@ struct InfoTab: View {
         let profile = model.profile(device.profileID)
         let fw = model.firmware(device.firmwareID)
         let session = model.session(device.id)
+        let pendingSwitch = switchTo
         VStack(alignment: .leading, spacing: 0) {
             InspectorSection {
                 HStack(spacing: 8) {
@@ -130,9 +131,9 @@ struct InfoTab: View {
             Button("Delete Device") { model.deleteDevice(device.id) }
             Button("Cancel") {}
         }
-        .alert(Binding(get: { switchTo.map { "Install \($0.version)?\n\nThe firmware partitions are rewritten; user data survives when the new images fit." } },
+        .alert(Binding(get: { pendingSwitch.map { "Install \($0.version)?\n\nThe firmware partitions are rewritten; user data survives when the new images fit." } },
                        set: { if $0 == nil { switchTo = nil } })) {
-            Button("Install") { if let fw = switchTo { model.switchFirmware(device.id, to: fw) }; switchTo = nil }
+            Button("Install") { if let fw = pendingSwitch { model.switchFirmware(device.id, to: fw) }; switchTo = nil }
             Button("Cancel") { switchTo = nil }
         }
     }

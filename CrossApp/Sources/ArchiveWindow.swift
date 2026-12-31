@@ -189,6 +189,7 @@ private struct LibraryDetail: View {
 
     var body: some View {
         let imports = model.archive.importsInProgress.map { ImportRow(path: $0.0, transfer: $0.1) }
+        let pendingDelete = toDelete
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text("Installed Firmware").font(.headline)
@@ -250,9 +251,9 @@ private struct LibraryDetail: View {
                 .padding(.vertical, 6)
             }
         }
-        .alert(Binding(get: { toDelete.map { "Remove \($0.marketingName) \($0.version)?\n\nThe unpacked images are deleted from the library." } },
+        .alert(Binding(get: { pendingDelete.map { "Remove \($0.marketingName) \($0.version)?\n\nThe unpacked images are deleted from the library." } },
                        set: { if $0 == nil { toDelete = nil } })) {
-            Button("Remove") { if let fw = toDelete { model.deleteFirmware(fw.id) }; toDelete = nil }
+            Button("Remove") { if let fw = pendingDelete { model.deleteFirmware(fw.id) }; toDelete = nil }
             Button("Cancel") { toDelete = nil }
         }
     }
