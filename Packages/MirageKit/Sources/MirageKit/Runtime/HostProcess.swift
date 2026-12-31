@@ -133,6 +133,9 @@ public enum HostProcess {
             }
             let isQEMUCandidate = isQEMU || arguments.contains(where: isQEMUIdentifier)
             let workingDirectory = isQEMUCandidate ? processCurrentDirectory(pid) : nil
+            if isQEMUCandidate && workingDirectory == nil && !processMayStillExist(pid) {
+                continue
+            }
             snapshots.append(ProcessSnapshot(pid: pid, executablePath: executable,
                                              arguments: arguments,
                                              workingDirectory: workingDirectory))

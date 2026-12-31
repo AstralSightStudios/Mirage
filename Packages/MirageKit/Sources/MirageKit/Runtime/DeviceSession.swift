@@ -198,11 +198,11 @@ public final class DeviceSession {
         guard let qemuURL = qemu ?? QEMULocator.locate() else {
             throw MirageError.notFound("qemu-system-arm not found. Build the qemu-miwear submodule (make qemu) or choose a QEMU binary in Settings.")
         }
-        try RuntimeOwnerGate.requireInactive(library: library, device: device, whileHolding: deviceLock)
         let requiresEvidence = firmware.product == "miwear.watch.q64gl" || profile.qemuBoard == "q64gl"
         guard !requiresEvidence || requiredStorage != nil else {
             throw MirageError.invalid("Q64GL boot requires parser-verified hardware and storage evidence")
         }
+        try RuntimeOwnerGate.requireInactive(library: library, device: device, whileHolding: deviceLock)
         if let requiredStorage {
             guard requiredStorage.expectedProfile == profile,
                   requiredStorage.contentFirmwareID == firmware.id else {
