@@ -516,7 +516,7 @@ private struct LaunchFixture {
                                                whileHoldingProfile: context.profileLock) == .verified)
     context.release()
 
-    try Data(repeating: 0, count: 16384).write(to: paths.sensorNOR, options: .atomic)
+    try MirageLibrary.writeAtomically(Data(repeating: 0, count: 16384), to: paths.sensorNOR)
     let corrupted = try Data(contentsOf: paths.sensorNOR)
     let metadata = try Data(contentsOf: paths.root.appendingPathComponent("device.json"))
     let session = DeviceSession(deviceID: prepared.device.id, library: fixture.library)

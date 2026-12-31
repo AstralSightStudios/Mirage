@@ -88,6 +88,7 @@ public enum HostProcess {
     static func processSnapshots() throws -> [ProcessSnapshot] {
         #if canImport(Darwin)
         let pids = try processIDs()
+        let currentUID = geteuid()
         var snapshots = [ProcessSnapshot]()
         snapshots.reserveCapacity(pids.count)
 
@@ -101,12 +102,15 @@ public enum HostProcess {
             }
 
             let isQEMU = isQEMUIdentifier(name) || executable.map(isQEMUIdentifier) == true
-            let needsArguments = isQEMU || isScriptInterpreter(name) ||
+            let isInterpreter = isScriptInterpreter(name) ||
                 executable.map(isScriptInterpreter) == true
+            let needsArguments = isQEMU || (isInterpreter && processUID(pid) == currentUID)
             let arguments: [String]
             if needsArguments {
                 do {
                     arguments = try processArguments(pid)
+                } catch ProcessArgumentsError.permissionDenied where !isQEMU {
+                    arguments = []
                 } catch {
                     if !processMayStillExist(pid) { continue }
                     throw error
@@ -166,6 +170,18 @@ public enum HostProcess {
         return String(cString: buffer)
     }
 
+    private enum ProcessArgumentsError: Error {
+        case permissionDenied
+    }
+
+    private static func processUID(_ pid: Int32) -> uid_t? {
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let copied = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard copied == expectedSize else { return nil }
+        return info.pbi_uid
+    }
+
     private static func processArguments(_ pid: Int32) throws -> [String] {
         // KERN_PROCARGS2 is 49 in Darwin's sysctl.h. It is conditionally
         // exposed by Apple's headers, so keep the SDK value local here.
@@ -175,6 +191,10 @@ public enum HostProcess {
             sysctl($0.baseAddress, u_int($0.count), nil, &requiredSize, nil, 0)
         }
         guard sizingResult == 0, requiredSize >= MemoryLayout<Int32>.size else {
+            let err = errno
+            if err == EPERM || err == EACCES || err == EINVAL {
+                throw ProcessArgumentsError.permissionDenied
+            }
             throw MirageError.process("Cannot size argv for process \(pid)")
         }
 
@@ -188,6 +208,10 @@ public enum HostProcess {
         }
         guard readResult == 0, actualSize <= bytes.count,
               actualSize >= MemoryLayout<Int32>.size else {
+            let err = errno
+            if readResult != 0 && (err == EPERM || err == EACCES || err == EINVAL) {
+                throw ProcessArgumentsError.permissionDenied
+            }
             throw MirageError.process("Cannot read complete argv for process \(pid)")
         }
         bytes.removeSubrange(actualSize..<bytes.count)

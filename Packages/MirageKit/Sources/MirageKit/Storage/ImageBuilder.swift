@@ -1240,14 +1240,22 @@ enum MirageFileIO {
         let flags: DWORD = allowOverwrite
             ? DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
             : DWORD(MOVEFILE_WRITE_THROUGH)
-        let moved = srcPath.withCString(encodedAs: UTF16.self) { wsrc in
-            dstPath.withCString(encodedAs: UTF16.self) { wdst in
-                MoveFileExW(wsrc, wdst, flags)
+        var lastError: DWORD = 0
+        for attempt in 0..<8 {
+            let moved = srcPath.withCString(encodedAs: UTF16.self) { wsrc in
+                dstPath.withCString(encodedAs: UTF16.self) { wdst in
+                    MoveFileExW(wsrc, wdst, flags)
+                }
             }
+            if moved { return }
+            lastError = GetLastError()
+            if (lastError == DWORD(ERROR_SHARING_VIOLATION) || lastError == DWORD(ERROR_ACCESS_DENIED)) && attempt < 7 {
+                Sleep(DWORD(20 * (attempt + 1)))
+                continue
+            }
+            break
         }
-        guard moved else {
-            throw MirageError.io("Cannot publish \(destination.lastPathComponent) (Win32 error \(GetLastError()))")
-        }
+        throw MirageError.io("Cannot publish \(destination.lastPathComponent) (Win32 error \(lastError))")
     }
 
     static func copyFileExclusive(_ source: URL, destination: URL) throws {

@@ -1516,7 +1516,7 @@ public struct RuntimeRecord: Codable, Sendable {
             throw MirageError.invalid("Runtime record contains invalid owner values")
         }
         try endpoints.validate()
-        try MirageLibrary.encoder.encode(self).write(to: url, options: .atomic)
+        try MirageLibrary.writeAtomically(try MirageLibrary.encoder.encode(self), to: url)
     }
 
     public static func read(from url: URL) -> RuntimeRecord? {

@@ -177,7 +177,7 @@ public final class MirageLibrary: @unchecked Sendable {
         var p = profile
         p.builtin = false
         let data = try Self.encoder.encode(p)
-        try data.write(to: profilesDirectory.appendingPathComponent("\(p.id).json"), options: .atomic)
+        try Self.writeAtomically(data, to: profilesDirectory.appendingPathComponent("\(p.id).json"))
     }
 
     public func deleteProfile(_ id: String) throws {
@@ -214,7 +214,8 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     func saveFirmware(_ fw: Firmware) throws {
-        try Self.encoder.encode(fw).write(to: firmwareDirectory(fw.id).appendingPathComponent("firmware.json"), options: .atomic)
+        let data = try Self.encoder.encode(fw)
+        try Self.writeAtomically(data, to: firmwareDirectory(fw.id).appendingPathComponent("firmware.json"))
     }
 
     public func deleteFirmware(_ id: String) throws {
@@ -259,7 +260,23 @@ public final class MirageLibrary: @unchecked Sendable {
         defer { lock.unlock() }
         let dir = deviceDirectory(device.id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try Self.encoder.encode(device).write(to: dir.appendingPathComponent("device.json"), options: .atomic)
+        let data = try Self.encoder.encode(device)
+        try Self.writeAtomically(data, to: dir.appendingPathComponent("device.json"))
+    }
+
+    static func writeAtomically(_ data: Data, to url: URL) throws {
+        #if os(Windows)
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString.lowercased())")
+        var published = false
+        defer { if !published { try? FileManager.default.removeItem(at: tmp) } }
+        try data.write(to: tmp)
+        try MirageFileIO.replaceFile(tmp, destination: url, allowOverwrite: true)
+        published = true
+        #else
+        try data.write(to: url, options: .atomic)
+        #endif
     }
 
     public func deleteDevice(_ id: UUID, whileHolding launchLock: DeviceLaunchLock) throws {
