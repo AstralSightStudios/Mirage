@@ -176,8 +176,12 @@ final class AppModel {
                 guard session.pid == pid, session.startedAt == startedAt else {
                     throw MirageError.process("The emulator restarted during handoff; try again")
                 }
-                let url = try session.astroboxConnectURL()
-                try await AstroBoxConnectLink.open(url)
+                let link = try session.astroboxConnectLink()
+                if let device = device(id) {
+                    let linkKeys = library.paths(for: device).astrobox.appendingPathComponent("link-keys")
+                    AstroBoxLinkKeys.syncForExternalHandoff(mac: link.mac, mirageLinkKeys: linkKeys)
+                }
+                try await AstroBoxConnectLink.open(link.url)
                 guard session.pid == pid, session.startedAt == startedAt, session.state.isActive else { return }
                 astroboxSentSessions[id] = startedAt
             } catch {

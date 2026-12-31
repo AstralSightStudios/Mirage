@@ -1,6 +1,7 @@
 //! Connection lifecycle: emulator bridge → Bluetooth link → companion core device.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,40 @@ static LINK: Mutex<Link> = Mutex::new(Link {
 /// Serialises connect / disconnect / teardown.
 static OP: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Bumped by `disconnect()` so an in-flight `connect()` wakes up and exits
+/// instead of holding `OP` until its deadline expires.
+static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+static CANCEL_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+fn is_cancelled(cancel_gen: u64) -> bool {
+    CANCEL_GEN.load(Ordering::SeqCst) != cancel_gen
+}
+
+async fn sleep_or_cancel(dur: Duration, cancel_gen: u64) -> bool {
+    if is_cancelled(cancel_gen) {
+        return true;
+    }
+    let notified = CANCEL_NOTIFY.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if is_cancelled(cancel_gen) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => is_cancelled(cancel_gen),
+        _ = notified => true,
+    }
+}
+
+fn has_stored_key(keys_path: &Path, addr: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(keys_path) else { return false };
+    let target = addr.trim().to_ascii_uppercase();
+    text.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(a, k)| a.trim().to_ascii_uppercase() == target && k.trim().len() == 32)
+    })
+}
+
 fn link() -> std::sync::MutexGuard<'static, Link> {
     LINK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -145,7 +180,11 @@ pub async fn connect(p: ConnectParams) -> Result<Value, String> {
         return Err("port must be non-zero".into());
     }
 
+    let cancel_gen = CANCEL_GEN.load(Ordering::SeqCst);
     let _op = OP.lock().await;
+    if is_cancelled(cancel_gen) {
+        return Err("connection cancelled".into());
+    }
     teardown(None).await;
 
     let session = {
@@ -157,8 +196,12 @@ pub async fn connect(p: ConnectParams) -> Result<Value, String> {
     };
     let deadline = Instant::now() + Duration::from_secs(p.timeout_secs.max(5));
 
-    match connect_inner(&p, &auth_key, &session, deadline).await {
+    match connect_inner(&p, &auth_key, &session, deadline, cancel_gen).await {
         Ok(device) => {
+            if is_cancelled(cancel_gen) {
+                teardown(None).await;
+                return Err("connection cancelled".into());
+            }
             set_state(ConnState::Connected, Some(device.clone()));
             tokio::spawn(watchdog(session));
             serde_json::to_value(device).map_err(|e| e.to_string())
@@ -176,6 +219,7 @@ async fn connect_inner(
     auth_key: &str,
     session: &Arc<Session>,
     deadline: Instant,
+    cancel_gen: u64,
 ) -> Result<DeviceSummary, String> {
     set_state(ConnState::Attaching, None);
     std::fs::create_dir_all(&p.state_dir)
@@ -185,12 +229,17 @@ async fn connect_inner(
     // 1. attach to the emulator's HCI bridge (it may not be listening yet)
     let endpoint = format!("{}:{}", p.host, p.port);
     loop {
+        if is_cancelled(cancel_gen) {
+            return Err("connection cancelled".into());
+        }
         let (host, port, keys) = (p.host.clone(), p.port, keys.clone());
         match blocking(move || bridge().attach(&host, port, Some(keys))).await? {
             Ok(_) => break,
             Err(err) if Instant::now() + Duration::from_secs(2) < deadline => {
                 log::info!(target: "mirage", "bridge {endpoint} not ready ({err}); retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if sleep_or_cancel(Duration::from_secs(2), cancel_gen).await {
+                    return Err("connection cancelled".into());
+                }
             }
             Err(err) => return Err(format!("cannot attach to the emulator bridge at {endpoint}: {err}")),
         }
@@ -205,21 +254,54 @@ async fn connect_inner(
     // up front without names; devices that answered this session's inquiry
     // carry names, so try those first (a stale bonded address only costs a
     // page timeout). Keep inquiring while the band may still be booting.
-    tokio::time::sleep(Duration::from_secs(3)).await; // attach's inquiry
+    if sleep_or_cancel(Duration::from_secs(3), cancel_gen).await {
+        return Err("connection cancelled".into());
+    }
     let mut attempt = 0;
     let found = 'search: loop {
+        if is_cancelled(cancel_gen) {
+            return Err("connection cancelled".into());
+        }
+        if !bridge().attached() {
+            return Err("the emulator bridge closed".into());
+        }
         let mut candidates = bridge().status().session.devices;
         candidates.sort_by_key(|d| d.name.trim().is_empty());
         let mut last_error = None;
         for dev in candidates {
+            if is_cancelled(cancel_gen) {
+                return Err("connection cancelled".into());
+            }
             attempt += 1;
             set_state(ConnState::Connecting, None);
+            let had_key = has_stored_key(&keys, &dev.addr);
             host::take_bridge_warning();
             let a = dev.addr.clone();
             let Err(err) = blocking(move || bridge().connect(&a, &[5, 1], false)).await? else {
                 break 'search dev;
             };
-            let reason = host::take_bridge_warning().unwrap_or_else(|| format!("{err:?}"));
+            let mut reason = host::take_bridge_warning().unwrap_or_else(|| format!("{err:?}"));
+            // If we tried a stored link key and the band rejected it with
+            // Authentication Failure (0x05 — e.g. the band was re-paired with
+            // external AstroBox using the same virtual peer address), emubt
+            // reports "declined" without ever showing a pairing prompt. Clear
+            // the stale key and retry once with fresh SSP pairing.
+            if had_key && reason.contains("declined") && bridge().attached() && !is_cancelled(cancel_gen) {
+                log::info!(
+                    target: "mirage",
+                    "stored link key for {} was rejected; clearing stale key and re-pairing (confirm on device)",
+                    dev.addr
+                );
+                host::take_bridge_warning();
+                let a_retry = dev.addr.clone();
+                let Err(retry_err) = blocking(move || bridge().connect(&a_retry, &[5, 1], true)).await? else {
+                    break 'search dev;
+                };
+                reason = host::take_bridge_warning().unwrap_or_else(|| format!("{retry_err:?}"));
+            }
+            if is_cancelled(cancel_gen) {
+                return Err("connection cancelled".into());
+            }
             if reason.contains("declined") {
                 return Err(format!("Bluetooth pairing failed: {reason}"));
             }
@@ -246,7 +328,9 @@ async fn connect_inner(
             }
             log::info!(target: "mirage", "inquiry still running; waiting");
         }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        if sleep_or_cancel(Duration::from_secs(4), cancel_gen).await {
+            return Err("connection cancelled".into());
+        }
     };
     let addr = found.addr.clone();
     let name = bridge()
@@ -294,6 +378,12 @@ async fn connect_inner(
         |data| async move { bridge().send_async(data).await.map_err(|e| SendError::Io(format!("{e:?}"))) },
     );
     let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(20));
+    let cancel_auth = CANCEL_NOTIFY.notified();
+    tokio::pin!(cancel_auth);
+    cancel_auth.as_mut().enable();
+    if is_cancelled(cancel_gen) {
+        return Err("connection cancelled".into());
+    }
     tokio::select! {
         r = tokio::time::timeout(remaining, auth) => match r {
             Ok(Ok(_)) => {}
@@ -301,14 +391,22 @@ async fn connect_inner(
             Err(_) => return Err("timed out authenticating with the band (wrong AuthKey?)".into()),
         },
         reason = session_lost(session) => return Err(format!("the band dropped the link while authenticating: {reason}")),
+        _ = &mut cancel_auth => return Err("connection cancelled".into()),
     }
     log::info!(target: "mirage", "authenticated with {name} ({addr})");
     save_credentials(&p.state_dir, &addr, &name, &endpoint).await;
 
     // 5. device info + battery
+    let cancel_info = CANCEL_NOTIFY.notified();
+    tokio::pin!(cancel_info);
+    cancel_info.as_mut().enable();
+    if is_cancelled(cancel_gen) {
+        return Err("connection cancelled".into());
+    }
     tokio::select! {
         d = fetch_device(&addr, &name) => Ok(d),
         reason = session_lost(session) => Err(format!("the band dropped the link: {reason}")),
+        _ = &mut cancel_info => Err("connection cancelled".into()),
     }
 }
 
@@ -453,6 +551,8 @@ pub fn status() -> Value {
 }
 
 pub async fn disconnect() -> Result<Value, String> {
+    CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+    CANCEL_NOTIFY.notify_waiters();
     let _op = OP.lock().await;
     teardown(None).await;
     Ok(Value::Null)

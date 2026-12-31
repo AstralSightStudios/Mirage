@@ -615,8 +615,12 @@ public struct DeviceStorage: Sendable {
                 let abDir = paths.astrobox
                 try? FileManager.default.createDirectory(at: abDir, withIntermediateDirectories: true)
                 let lk = BindSeed.linkKey(database: btDatabase)
+                let linkKeysURL = abDir.appendingPathComponent("link-keys")
                 let line = "\(device.identity.bluetoothAddress)=\(lk)\n"
-                try? line.data(using: .utf8)?.write(to: abDir.appendingPathComponent("link-keys"))
+                try? line.data(using: .utf8)?.write(to: linkKeysURL)
+                AstroBoxLinkKeys.pushToExternal(mac: device.identity.bluetoothAddress,
+                                                mirageLinkKeys: linkKeysURL,
+                                                onlyIfExternalDirectoryExists: true)
             }
         }
         if let emmc = profile.storage.emmc {

@@ -79,7 +79,11 @@ final class AstroBoxService {
 
     private func call(_ method: String, _ params: [String: Any] = [:], onStart: ((UInt64) -> Void)? = nil) async throws -> Any {
         guard AstroBoxFFI.available else {
+            #if os(Windows)
+            throw MirageError.process("This Mirage build doesn’t include the companion core (build it with Scripts\\build-companion-core.ps1).")
+            #else
             throw MirageError.process("This Mirage build doesn’t include the companion core (build it with Scripts/build-companion-core.sh).")
+            #endif
         }
         let data = try JSONSerialization.data(withJSONObject: params)
         let json = String(decoding: data, as: UTF8.self)
@@ -132,11 +136,31 @@ final class AstroBoxService {
         deviceID = device.id
         state = .connecting
         try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+        let linkKeysURL = stateDirectory.appendingPathComponent("link-keys")
+        let deviceMAC = device.identity.bluetoothAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !deviceMAC.isEmpty {
+            AstroBoxLinkKeys.pullFromExternalIfNewer(mac: deviceMAC, mirageLinkKeys: linkKeysURL)
+        }
         do {
-            let r = try await call("connect", ["host": "127.0.0.1", "port": port, "authKey": device.binding.authKey,
-                                               "stateDir": stateDirectory.path, "timeoutSecs": 180])
+            var params: [String: Any] = [
+                "host": "127.0.0.1",
+                "port": port,
+                "authKey": device.binding.authKey,
+                "stateDir": stateDirectory.path,
+                "timeoutSecs": 180,
+            ]
+            if !deviceMAC.isEmpty {
+                params["bandAddr"] = deviceMAC
+            }
+            let r = try await call("connect", params)
             guard generation == connectionGeneration else { return }
-            info = Self.parseInfo(r)
+            let parsed = Self.parseInfo(r)
+            info = parsed
+            let syncedMAC = parsed.address.isEmpty ? deviceMAC : parsed.address
+            if !syncedMAC.isEmpty {
+                AstroBoxLinkKeys.pushToExternal(mac: syncedMAC, mirageLinkKeys: linkKeysURL,
+                                                onlyIfExternalDirectoryExists: true)
+            }
             state = .connected
             await refreshApps()
         } catch {
@@ -262,7 +286,10 @@ final class AstroBoxService {
         let d = v as? [String: Any] ?? [:]
         var battery: Int?
         if let b = d["battery"] as? NSNumber { battery = b.intValue }
-        if let b = d["battery"] as? [String: Any], let c = b["capacity"] as? NSNumber { battery = c.intValue }
+        if let b = d["battery"] as? [String: Any],
+           let c = (b["level"] as? NSNumber) ?? (b["capacity"] as? NSNumber) {
+            battery = c.intValue
+        }
         return DeviceInfo(name: string(d["name"]), address: string(d["addr"]), serialNumber: string(d["serialNumber"]),
                           firmwareVersion: string(d["firmwareVersion"]), model: string(d["model"]),
                           productDevice: string(d["productDevice"]), battery: battery)
