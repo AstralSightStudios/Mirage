@@ -277,6 +277,12 @@ private struct StrictEndpointJSONKey: CodingKey {
     init?(intValue: Int) { return nil }
 }
 
+#if canImport(Darwin)
+private let darwinIgnoreSIGPIPE: Void = {
+    _ = signal(SIGPIPE, SIG_IGN)
+}()
+#endif
+
 /// A blocking stream socket (unix or TCP) with a few conveniences.
 public final class StreamSocket: @unchecked Sendable {
     private(set) var handle: NativeSocket
@@ -285,6 +291,7 @@ public final class StreamSocket: @unchecked Sendable {
     init(handle: NativeSocket) {
         self.handle = handle
         #if canImport(Darwin)
+        _ = darwinIgnoreSIGPIPE
         var on: Int32 = 1
         setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         #endif

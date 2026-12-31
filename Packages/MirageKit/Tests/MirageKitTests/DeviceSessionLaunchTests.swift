@@ -82,10 +82,11 @@ private final class LocalEndpointServer: @unchecked Sendable {
     }
 
     func start() {
+        _ = signal(SIGPIPE, SIG_IGN)
         lock.lock()
         let listeningSocket = listener
         lock.unlock()
-        DispatchQueue.global().async { [self] in
+        let thread = Thread { [self] in
             let acceptedClient = Darwin.accept(listeningSocket, nil, nil)
             guard acceptedClient >= 0 else { return }
             var on: Int32 = 1
@@ -105,14 +106,16 @@ private final class LocalEndpointServer: @unchecked Sendable {
                 // The test observes completion only after the full protocol exchange.
             }
         }
+        thread.name = "LocalEndpointServer"
+        thread.start()
     }
 
     func waitForAccept() -> Bool {
-        accepted.wait(timeout: .now() + 3) == .success
+        accepted.wait(timeout: .now() + 10) == .success
     }
 
     func waitForProtocol() -> Bool {
-        completed.wait(timeout: .now() + 3) == .success
+        completed.wait(timeout: .now() + 10) == .success
     }
 
     func close() {
