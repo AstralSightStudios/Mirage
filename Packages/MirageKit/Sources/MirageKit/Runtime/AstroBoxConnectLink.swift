@@ -207,7 +207,12 @@ public enum AstroBoxLinkKeys {
             return false
         }
         let output = lines.joined(separator: "\n") + "\n"
-        try Data(output.utf8).write(to: url, options: .atomic)
+        let payload = Data(output.utf8)
+        do {
+            try payload.write(to: url, options: .atomic)
+        } catch {
+            try payload.write(to: url)
+        }
         return true
     }
 
