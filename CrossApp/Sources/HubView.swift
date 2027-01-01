@@ -32,7 +32,7 @@ enum ShutdownOnQuitPreference {
             return MirageLibrary.defaults.bool(forKey: key)
         }
         set {
-            MirageLibrary.defaults.set(newValue, forKey: key)
+            MirageLibrary.setPreference(newValue, forKey: key)
         }
     }
 }

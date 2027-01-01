@@ -67,13 +67,13 @@ final class AppModel {
 
     /// Switches to another library folder.
     func setLibraryRoot(_ url: URL) {
-        MirageLibrary.setConfiguredRoot(url)
         guard sessions.values.allSatisfy({ !$0.state.isActive }) else {
             report("Shut down all devices first", "Running devices keep their images in the current library.")
             return
         }
         do {
             library = try MirageLibrary(root: url)
+            MirageLibrary.setConfiguredRoot(url)
             archive.library = library
             sessions = [:]
             storageInspectionStates = [:]

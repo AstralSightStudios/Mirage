@@ -48,7 +48,7 @@ enum CommandHistoryStore {
 
     static func save(_ items: [String]) {
         if let data = try? JSONEncoder().encode(Array(items.suffix(200))) {
-            MirageLibrary.defaults.set(data, forKey: key)
+            MirageLibrary.setPreference(data, forKey: key)
         }
     }
 }

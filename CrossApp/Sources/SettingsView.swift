@@ -96,7 +96,7 @@ private struct EmulatorSettings: View {
             HStack(spacing: 8) {
                 TextField("Custom qemu-system-arm path", text: $custom)
                 Button("Apply") {
-                    MirageLibrary.defaults.set(custom, forKey: QEMULocator.overrideKey)
+                    MirageLibrary.setPreference(custom, forKey: QEMULocator.overrideKey)
                     candidates = QEMULocator.candidates()
                     load()
                 }
@@ -148,7 +148,7 @@ private struct ArchiveSettings: View {
     }
 
     private func save() {
-        MirageLibrary.defaults.set(token, forKey: FirmwareArchiveClient.tokenKey)
+        MirageLibrary.setPreference(token, forKey: FirmwareArchiveClient.tokenKey)
         saved = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
