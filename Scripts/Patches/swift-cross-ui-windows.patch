@@ -31,7 +31,7 @@ index 9a23632..8945552 100644
      }
  }
 diff --git a/Sources/WinUIBackend/WinUIBackend+Sheets.swift b/Sources/WinUIBackend/WinUIBackend+Sheets.swift
-index 7c0bf8f..cffd4b8 100644
+index 7c0bf8f..99e3cd0 100644
 --- a/Sources/WinUIBackend/WinUIBackend+Sheets.swift
 +++ b/Sources/WinUIBackend/WinUIBackend+Sheets.swift
 @@ -10,6 +10,40 @@ import WinSDK
@@ -83,7 +83,20 @@ index 7c0bf8f..cffd4b8 100644
          }
          sheet.keyboardAccelerators.append(accelerator)
          sheet.keyboardAcceleratorPlacementMode = .hidden
-@@ -87,27 +120,17 @@ extension WinUIBackend: BackendFeatures.Sheets {
+@@ -65,8 +98,10 @@ extension WinUIBackend: BackendFeatures.Sheets {
+         backgroundColor: SwiftCrossUI.Color.Resolved?,
+         interactiveDismissDisabled: Bool
+     ) {
+-        sheet.width = Double(size.x)
+-        sheet.height = Double(size.y)
++        // WinUI ContentDialog wraps its content in 24px ContentDialogPadding on
++        // all sides; add 48px so the sheet content receives its full measured size.
++        sheet.width = Double(size.x + 48)
++        sheet.height = Double(size.y + 48)
+         sheet.dismissHandler = onDismiss
+ 
+         if let backgroundColor {
+@@ -87,27 +122,17 @@ extension WinUIBackend: BackendFeatures.Sheets {
          parentSheet: Sheet?
      ) {
          sheet.xamlRoot = window.content.xamlRoot
@@ -120,10 +133,172 @@ index 7c0bf8f..cffd4b8 100644
  
      public func size(ofSheet sheet: Sheet) -> SIMD2<Int> {
 diff --git a/Sources/WinUIBackend/WinUIBackend.swift b/Sources/WinUIBackend/WinUIBackend.swift
-index 9d31326..1c43eed 100644
+index 9d31326..6cb5381 100644
 --- a/Sources/WinUIBackend/WinUIBackend.swift
 +++ b/Sources/WinUIBackend/WinUIBackend.swift
-@@ -500,18 +500,18 @@ public final class WinUIBackend:
+@@ -90,6 +90,7 @@ public final class WinUIBackend:
+     BaseAppBackend,
+     BackendFeatures.ApplicationMenus,
+     BackendFeatures.ExternalURLs,
++    BackendFeatures.RevealFiles,
+     BackendFeatures.IncomingURLs,
+     BackendFeatures.FileDialogs,
+     BackendFeatures.CornerRadius,
+@@ -309,28 +310,38 @@ public final class WinUIBackend:
+     }
+ 
+     public func updateWindow(_ window: Window, environment: EnvironmentValues) {
+-        window.menuBar.requestedTheme = switch environment.colorScheme {
+-            case .light: .light
+-            case .dark: .dark
+-        }
++        let isDark = environment.colorScheme == .dark
++        let theme: WinUI.ElementTheme = isDark ? .dark : .light
++        window.grid.requestedTheme = theme
++        window.menuBar.requestedTheme = theme
+ 
+-        let backgroundColor: SwiftCrossUI.Color = switch environment.colorScheme {
+-            case .light: .white
+-            case .dark: .black
+-        }
+         let brush = WinUI.SolidColorBrush()
+-        brush.color = backgroundColor.resolve(in: environment).uwpColor
++        if window.systemBackdrop != nil {
++            // Keep root grid transparent so native WinUI MicaBackdrop shines through.
++            brush.color = UWP.Color(a: 0, r: 0, g: 0, b: 0)
++        } else {
++            let backgroundColor: SwiftCrossUI.Color = isDark ? .black : .white
++            brush.color = backgroundColor.resolve(in: environment).uwpColor
++        }
+         window.grid.background = brush
++        window.applyImmersiveTitleBarTheme(isDark: isDark)
+     }
+ 
+     public func size(ofWindow window: Window) -> SIMD2<Int> {
++        let bounds = window.bounds
++        if bounds.width > 0 && bounds.height > 0 {
++            return SIMD2(
++                Int(bounds.width.rounded(.towardZero)),
++                max(0, Int(bounds.height.rounded(.towardZero)) - window.contentHeightAdjustment)
++            )
++        }
+         let size = window.appWindow.clientSize
+         let scaleFactor = window.scaleFactor
+         let width = Double(size.width) / scaleFactor
+         let height = Double(size.height) / scaleFactor
+         let out = SIMD2(
+             Int(width.rounded(.towardZero)),
+-            Int(height.rounded(.towardZero)) - window.contentHeightAdjustment
++            max(0, Int(height.rounded(.towardZero)) - window.contentHeightAdjustment)
+         )
+         return out
+     }
+@@ -363,10 +374,12 @@ public final class WinUIBackend:
+         ofWindow window: Window,
+         to action: @escaping (SIMD2<Int>) -> Void
+     ) {
+-        window.sizeChanged.addHandler { _, args in
++        window.resizeAction = action
++        window.sizeChanged.addHandler { [weak window] _, args in
++            guard let window, let args else { return }
+             let size = SIMD2(
+-                Int(args!.size.width.rounded(.awayFromZero)),
+-                Int(args!.size.height.rounded(.awayFromZero)) - window.contentHeightAdjustment
++                Int(args.size.width.rounded(.towardZero)),
++                max(0, Int(args.size.height.rounded(.towardZero)) - window.contentHeightAdjustment)
+             )
+             action(size)
+         }
+@@ -374,6 +387,7 @@ public final class WinUIBackend:
+ 
+     public func setTitle(ofWindow window: Window, to title: String) {
+         window.title = title
++        window.titleBlock.text = title
+     }
+ 
+     public func setBehaviors(
+@@ -415,6 +429,30 @@ public final class WinUIBackend:
+         } catch {
+             logger.warning("Failed to activate window: \(error)")
+         }
++        bringToFront(window)
++        // Re-assert foreground Z-order after the current pointer/dialog-dismiss
++        // sequence on the caller window finishes (e.g. opening Firmware Archives
++        // from a sidebar button or while dismissing the New Device sheet).
++        Task { @MainActor [weak self, weak window] in
++            try? await Task.sleep(nanoseconds: 60_000_000)
++            guard let self, let window, self.windows.contains(where: { $0 === window }) else {
++                return
++            }
++            self.bringToFront(window)
++        }
++    }
++
++    private func bringToFront(_ window: Window) {
++        if let hwnd = window.getHWND() {
++            if IsIconic(hwnd) {
++                ShowWindow(hwnd, SW_RESTORE)
++            }
++            try? window.appWindow?.moveInZOrderAtTop()
++            _ = BringWindowToTop(hwnd)
++            _ = SetForegroundWindow(hwnd)
++        } else {
++            try? window.appWindow?.moveInZOrderAtTop()
++        }
+     }
+ 
+     public func close(window: Window) {
+@@ -449,6 +487,49 @@ public final class WinUIBackend:
+         semaphore.wait()
+     }
+ 
++    public func revealFile(_ url: URL) throws {
++        func toWindowsPath(_ u: URL) -> String {
++            var p = u.withUnsafeFileSystemRepresentation { ptr -> String in
++                ptr.map { String(cString: $0) } ?? u.path
++            }
++            if p.hasPrefix("/"), p.count >= 3 {
++                let idx = p.index(p.startIndex, offsetBy: 2)
++                if p[idx] == ":" {
++                    p.removeFirst()
++                }
++            }
++            return p.replacingOccurrences(of: "/", with: "\\")
++        }
++
++        let fm = FileManager.default
++        var target = url
++        var winPath = toWindowsPath(target)
++        var isDir: ObjCBool = false
++        if !fm.fileExists(atPath: winPath, isDirectory: &isDir) {
++            var parent = target.deletingLastPathComponent()
++            var parentPath = toWindowsPath(parent)
++            while parentPath != winPath && !fm.fileExists(atPath: parentPath, isDirectory: &isDir) {
++                target = parent
++                winPath = parentPath
++                parent = target.deletingLastPathComponent()
++                parentPath = toWindowsPath(parent)
++            }
++            winPath = parentPath
++            _ = fm.fileExists(atPath: winPath, isDirectory: &isDir)
++        }
++
++        let verb = "open"
++        let app = "explorer.exe"
++        let params = isDir.boolValue ? "\"\(winPath)\"" : "/select,\"\(winPath)\""
++        verb.withCString(encodedAs: UTF16.self) { vPtr in
++            app.withCString(encodedAs: UTF16.self) { aPtr in
++                params.withCString(encodedAs: UTF16.self) { pPtr in
++                    _ = ShellExecuteW(nil, vPtr, aPtr, pPtr, nil, SW_SHOWNORMAL)
++                }
++            }
++        }
++    }
++
+     public func runInMainThread(action: @escaping @MainActor () -> Void) {
+         _ = try! dispatcherQueue!.tryEnqueue(.normal) {
+             MainActor.assumeIsolated(action)
+@@ -500,24 +581,24 @@ public final class WinUIBackend:
          _ submenus: [ResolvedMenu.Submenu],
          environment: EnvironmentValues
      ) {
@@ -152,7 +327,107 @@ index 9d31326..1c43eed 100644
              window.menuBar.items.clear()
              for item in items {
                  window.menuBar.items.append(item)
-@@ -1615,10 +1615,32 @@ public final class WinUIBackend:
+             }
+             window.setMenuBarVisible(!items.isEmpty)
+-            window.menuBar.requestedTheme = .dark
++            window.menuBar.requestedTheme = environment.colorScheme == .dark ? .dark : .light
+         }
+     }
+ 
+@@ -965,6 +1046,8 @@ public final class WinUIBackend:
+ 
+         let block = createTextView() as! WinUI.TextBlock
+         block.text = label
++        block.textWrapping = .noWrap
++        block.textTrimming = .none
+         button.content = block
+         environment.apply(to: block)
+ 
+@@ -999,6 +1082,8 @@ public final class WinUIBackend:
+ 
+         let block = createTextView() as! WinUI.TextBlock
+         block.text = label
++        block.textWrapping = .noWrap
++        block.textTrimming = .none
+         button.content = block
+         environment.apply(to: block)
+ 
+@@ -1447,7 +1532,7 @@ public final class WinUIBackend:
+     public func createSplitView(leadingChild: Widget, trailingChild: Widget) -> Widget {
+         let splitView = CustomSplitView()
+         splitView.pane = leadingChild
+-        splitView.content = trailingChild
++        splitView.setElevatedContent(trailingChild)
+         splitView.isPaneOpen = true
+         splitView.displayMode = .inline
+         return splitView
+@@ -1492,6 +1577,16 @@ public final class WinUIBackend:
+         return toggle
+     }
+ 
++    private func applyToggleForeground(_ toggle: ToggleButton, checked: Bool) {
++        guard let block = toggle.content as? TextBlock else { return }
++        let isDark = toggle.requestedTheme == .dark
++        let useDarkText = isDark ? checked : !checked
++        let color = useDarkText
++            ? UWP.Color(a: 255, r: 0, g: 0, b: 0)
++            : UWP.Color(a: 255, r: 255, g: 255, b: 255)
++        block.foreground = SolidColorBrush(color)
++    }
++
+     public func updateToggle(
+         _ toggle: Widget,
+         label: String,
+@@ -1499,36 +1594,29 @@ public final class WinUIBackend:
+         onChange: @escaping (Bool) -> Void
+     ) {
+         let toggle = toggle as! ToggleButton
+-        let block = TextBlock()
++        let block = (toggle.content as? TextBlock) ?? TextBlock()
+         block.text = label
+-        toggle.content = block
+-
+-        // Use opposite color scheme for label if checked to match WinUI's default
+-        // behaviour.
+-        environment.with(
+-            \.colorScheme,
+-            toggle.isChecked == true
+-                ? environment.colorScheme.opposite
+-                : environment.colorScheme
+-        ).apply(to: block)
++        block.textWrapping = .noWrap
++        block.textTrimming = .none
++        if toggle.content == nil {
++            toggle.content = block
++        }
+ 
++        environment.apply(to: block)
+         environment.apply(to: toggle)
++        try? toggle.clearValue(WinUI.Control.foregroundProperty)
++        applyToggleForeground(toggle, checked: toggle.isChecked == true)
+ 
+-        internalState.toggleClickActions[ObjectIdentifier(toggle)] = { state in
++        internalState.toggleClickActions[ObjectIdentifier(toggle)] = { [weak self] state in
+             onChange(state)
+-
+-            // Update label color scheme just in case the update doesn't get
+-            // propagated back to us (e.g. if the user passes in a dummy binding)
+-            environment.with(
+-                \.colorScheme,
+-                state ? environment.colorScheme.opposite : environment.colorScheme
+-            ).apply(to: block)
++            self?.applyToggleForeground(toggle, checked: state)
+         }
+     }
+ 
+     public func setState(ofToggle toggle: Widget, to state: Bool) {
+         let toggle = toggle as! ToggleButton
+         toggle.isChecked = state
++        applyToggleForeground(toggle, checked: state)
+     }
+ 
+     public func createSwitch() -> Widget {
+@@ -1615,10 +1703,32 @@ public final class WinUIBackend:
          window: Window?,
          resultHandler handleResult: @escaping (DialogResult<[URL]>) -> Void
      ) {
@@ -187,14 +462,253 @@ index 9d31326..1c43eed 100644
          let interface: SwiftIInitializeWithWindow = try! picker.thisPtr.QueryInterface()
          try! interface.initialize(with: hwnd)
  
-@@ -2325,6 +2347,7 @@ public class CustomWindow: WinUI.Window {
+@@ -2269,6 +2379,57 @@ final class CustomRadioButtons: RadioButtons {
+ 
+ final class CustomSplitView: SplitView {
+     var sidebarResizeHandler: (() -> Void)?
++    private let contentBorder = WinUI.Border()
++    private let contentHost = WinUI.Grid()
++
++    override init() {
++        super.init()
++        let transparent = WinUI.SolidColorBrush(UWP.Color(a: 0, r: 0, g: 0, b: 0))
++        background = transparent
++        paneBackground = transparent
++
++        // Match WinUI 3 NavigationView's elevated ContentGrid surface:
++        // 8px top-left rounded corner, 1px top & left hairline stroke,
++        // and LayerFillColorDefault translucent surface floating over Mica.
++        contentBorder.cornerRadius = WinUI.CornerRadius(
++            topLeft: 8, topRight: 0, bottomRight: 0, bottomLeft: 0
++        )
++        contentBorder.borderThickness = WinUI.Thickness(
++            left: 1, top: 1, right: 0, bottom: 0
++        )
++        contentBorder.horizontalAlignment = .stretch
++        contentBorder.verticalAlignment = .stretch
++        contentBorder.isHitTestVisible = false
++
++        contentHost.horizontalAlignment = .stretch
++        contentHost.verticalAlignment = .stretch
++        contentHost.children.append(contentBorder)
++        content = contentHost
++
++        applySurfaceTheme()
++        loaded.addHandler { [weak self] _, _ in
++            self?.applySurfaceTheme()
++        }
++        actualThemeChanged.addHandler { [weak self] _, _ in
++            self?.applySurfaceTheme()
++        }
++    }
++
++    func setElevatedContent(_ child: WinUI.FrameworkElement) {
++        contentHost.children.append(child)
++    }
++
++    func applySurfaceTheme() {
++        let isDark = actualTheme == .dark
++        let fill = isDark
++            ? UWP.Color(a: 112, r: 58, g: 58, b: 58)
++            : UWP.Color(a: 168, r: 255, g: 255, b: 255)
++        let stroke = isDark
++            ? UWP.Color(a: 28, r: 255, g: 255, b: 255)
++            : UWP.Color(a: 22, r: 0, g: 0, b: 0)
++        contentBorder.background = WinUI.SolidColorBrush(fill)
++        contentBorder.borderBrush = WinUI.SolidColorBrush(stroke)
++    }
+ }
+ 
+ final class TapGestureTarget: WinUI.Canvas {
+@@ -2318,20 +2479,33 @@ public class CustomWindow: WinUI.Window {
+     /// Hardcoded menu bar height from MenuBar_themeresources.xaml in the
+     /// microsoft-ui-xaml repository (the MenuBarHeight property)
+     private static let menuBarHeight = 40
+-
++    private static let compactTitleBarHeight = 32
++
++    var titleBarGrid = WinUI.Grid()
++    var titleHeader = WinUI.StackPanel()
++    var titleIcon = WinUI.Image()
++    var titleBlock = WinUI.TextBlock()
++    var titleSeparator = WinUI.Border()
++    var titleBarDragRegion = WinUI.Border()
+     var menuBar = WinUI.MenuBar()
+     var child: WinUIBackend.Widget?
+     var grid: WinUI.Grid
      var cachedAppWindow: WinAppSDK.AppWindow!
      var isActive = false
      var currentAlert: WinUIBackend.Alert?
 +    var currentSheet: WinUIBackend.Sheet?
++    var resizeAction: ((SIMD2<Int>) -> Void)?
  
      private(set) var menuBarIsVisible = false
++    private(set) var immersiveTitleBar = false
  
+     /// The amount of height to subtract off the window height to obtain the
+     /// window's available content height.
+     var contentHeightAdjustment: Int {
+-        menuBarIsVisible ? Self.menuBarHeight : 0
++        if immersiveTitleBar {
++            return menuBarIsVisible ? Self.menuBarHeight : Self.compactTitleBarHeight
++        }
++        return menuBarIsVisible ? Self.menuBarHeight : 0
+     }
+ 
+     var scaleFactor: Double {
+@@ -2366,12 +2540,64 @@ public class CustomWindow: WinUI.Window {
+ 
+         super.init()
+ 
++        // Enable native Windows 11 Mica backdrop when supported.
++        self.systemBackdrop = WinUI.MicaBackdrop()
++
+         let menuBarRowDefinition = WinUI.RowDefinition()
+         let contentRowDefinition = WinUI.RowDefinition()
+         grid.rowDefinitions.append(menuBarRowDefinition)
+         grid.rowDefinitions.append(contentRowDefinition)
+-        grid.children.append(menuBar)
+-        WinUI.Grid.setRow(menuBar, 0)
++
++        // Build immersive title bar row: [App Title] [MenuBar] [Draggable Space] [Caption Inset]
++        let titleCol = WinUI.ColumnDefinition()
++        titleCol.width = WinUI.GridLength(value: 0, gridUnitType: .auto)
++        let menuCol = WinUI.ColumnDefinition()
++        menuCol.width = WinUI.GridLength(value: 0, gridUnitType: .auto)
++        let dragCol = WinUI.ColumnDefinition()
++        dragCol.width = WinUI.GridLength(value: 1, gridUnitType: .star)
++        let captionCol = WinUI.ColumnDefinition()
++        captionCol.width = WinUI.GridLength(value: 144, gridUnitType: .pixel)
++        titleBarGrid.columnDefinitions.append(titleCol)
++        titleBarGrid.columnDefinitions.append(menuCol)
++        titleBarGrid.columnDefinitions.append(dragCol)
++        titleBarGrid.columnDefinitions.append(captionCol)
++
++        titleHeader.orientation = .horizontal
++        titleHeader.spacing = 8
++        titleHeader.verticalAlignment = .center
++        titleHeader.margin = WinUI.Thickness(left: 14, top: 0, right: 8, bottom: 0)
++
++        titleIcon.width = 16
++        titleIcon.height = 16
++        titleIcon.verticalAlignment = .center
++        titleIcon.visibility = .collapsed
++        titleHeader.children.append(titleIcon)
++
++        titleBlock.fontSize = 12.5
++        titleBlock.fontWeight.weight = 600
++        titleBlock.verticalAlignment = .center
++        titleHeader.children.append(titleBlock)
++
++        titleSeparator.width = 1
++        titleSeparator.height = 14
++        titleSeparator.margin = WinUI.Thickness(left: 6, top: 0, right: 0, bottom: 0)
++        titleSeparator.verticalAlignment = .center
++        titleSeparator.visibility = .collapsed
++        titleHeader.children.append(titleSeparator)
++
++        titleBarGrid.children.append(titleHeader)
++        WinUI.Grid.setColumn(titleHeader, 0)
++
++        menuBar.verticalAlignment = .center
++        titleBarGrid.children.append(menuBar)
++        WinUI.Grid.setColumn(menuBar, 1)
++
++        titleBarDragRegion.background = WinUI.SolidColorBrush(UWP.Color(a: 0, r: 0, g: 0, b: 0))
++        titleBarGrid.children.append(titleBarDragRegion)
++        WinUI.Grid.setColumn(titleBarDragRegion, 2)
++
++        grid.children.append(titleBarGrid)
++        WinUI.Grid.setRow(titleBarGrid, 0)
+         self.content = grid
+ 
+         // NB: This event fires when the window is activated _or_ deactivated.
+@@ -2390,23 +2616,83 @@ public class CustomWindow: WinUI.Window {
+         // https://github.com/thebrowsercompany/swift-winrt/issues/199#issuecomment-2611006020
+         cachedAppWindow = appWindow
+ 
++        if WinAppSDK.AppWindowTitleBar.isCustomizationSupported() {
++            immersiveTitleBar = true
++            self.extendsContentIntoTitleBar = true
++            try? self.setTitleBar(titleBarDragRegion)
++        } else {
++            titleHeader.visibility = .collapsed
++            captionCol.width = WinUI.GridLength(value: 0, gridUnitType: .pixel)
++        }
++
+         // Default to not showing the menu bar; we only want to show it when it's non-empty
+         setMenuBarVisible(menuBarIsVisible)
+     }
+ 
++    public func setTitleBarIcon(url: URL) {
++        let bitmap = WinUI.BitmapImage()
++        bitmap.uriSource = WindowsFoundation.Uri(url.absoluteString)
++        titleIcon.source = bitmap
++        titleIcon.visibility = .visible
++    }
++
++    func applyImmersiveTitleBarTheme(isDark: Bool) {
++        let fg = isDark ? UWP.Color(a: 240, r: 255, g: 255, b: 255) : UWP.Color(a: 240, r: 20, g: 20, b: 20)
++        titleBlock.foreground = WinUI.SolidColorBrush(fg)
++        let sep = isDark ? UWP.Color(a: 45, r: 255, g: 255, b: 255) : UWP.Color(a: 40, r: 0, g: 0, b: 0)
++        titleSeparator.background = WinUI.SolidColorBrush(sep)
++        guard immersiveTitleBar, let titleBar = cachedAppWindow?.titleBar else { return }
++        let transparent = UWP.Color(a: 0, r: 0, g: 0, b: 0)
++        titleBar.buttonBackgroundColor = transparent
++        titleBar.buttonInactiveBackgroundColor = transparent
++        if isDark {
++            titleBar.buttonForegroundColor = UWP.Color(a: 255, r: 255, g: 255, b: 255)
++            titleBar.buttonHoverForegroundColor = UWP.Color(a: 255, r: 255, g: 255, b: 255)
++            titleBar.buttonPressedForegroundColor = UWP.Color(a: 220, r: 255, g: 255, b: 255)
++            titleBar.buttonInactiveForegroundColor = UWP.Color(a: 130, r: 255, g: 255, b: 255)
++            titleBar.buttonHoverBackgroundColor = UWP.Color(a: 20, r: 255, g: 255, b: 255)
++            titleBar.buttonPressedBackgroundColor = UWP.Color(a: 12, r: 255, g: 255, b: 255)
++        } else {
++            titleBar.buttonForegroundColor = UWP.Color(a: 255, r: 20, g: 20, b: 20)
++            titleBar.buttonHoverForegroundColor = UWP.Color(a: 255, r: 0, g: 0, b: 0)
++            titleBar.buttonPressedForegroundColor = UWP.Color(a: 200, r: 0, g: 0, b: 0)
++            titleBar.buttonInactiveForegroundColor = UWP.Color(a: 120, r: 20, g: 20, b: 20)
++            titleBar.buttonHoverBackgroundColor = UWP.Color(a: 14, r: 0, g: 0, b: 0)
++            titleBar.buttonPressedBackgroundColor = UWP.Color(a: 9, r: 0, g: 0, b: 0)
++        }
++    }
++
+     /// Sets whether the menu bar of the current window is visible. The menu bar
+     /// is what holds the in-window app menu, it's not the title bar (the one with
+     /// the window controls).
+     public func setMenuBarVisible(_ visible: Bool) {
++        let previousAdjustment = contentHeightAdjustment
++        menuBarIsVisible = visible
++        menuBar.visibility = visible ? .visible : .collapsed
++        titleSeparator.visibility = (immersiveTitleBar && visible) ? .visible : .collapsed
++        let rowHeight: Double = {
++            if immersiveTitleBar {
++                return Double(visible ? Self.menuBarHeight : Self.compactTitleBarHeight)
++            }
++            return visible ? Double(Self.menuBarHeight) : 0
++        }()
+         grid.rowDefinitions[0]!.height = WinUI.GridLength(
+-            value: visible ? Double(Self.menuBarHeight) : 0,
++            value: rowHeight,
+             gridUnitType: .pixel
+         )
+-        menuBarIsVisible = visible
++        if contentHeightAdjustment != previousAdjustment,
++           bounds.width > 0 && bounds.height > 0 {
++            resizeAction?(SIMD2(
++                Int(bounds.width.rounded(.towardZero)),
++                max(0, Int(bounds.height.rounded(.towardZero)) - contentHeightAdjustment)
++            ))
++        }
+     }
+ 
+     public func setChild(_ child: WinUIBackend.Widget) {
+         self.child = child
++        child.horizontalAlignment = .left
++        child.verticalAlignment = .top
+         grid.children.append(child)
+         WinUI.Grid.setRow(child, 1)
+     }
 diff --git a/Sources/WinUIBackend/WinUIElementRepresentable.swift b/Sources/WinUIBackend/WinUIElementRepresentable.swift
 index 025af93..624169b 100644
 --- a/Sources/WinUIBackend/WinUIElementRepresentable.swift

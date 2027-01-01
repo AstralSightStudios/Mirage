@@ -494,8 +494,6 @@ public enum ImageBuilder {
             throw MirageError.invalid("NAND image size must be positive")
         }
         try MirageFileIO.truncate(descriptor, size: Int64(spec.imageSize))
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        try output.seek(toOffset: 0)
         if let systemPages = spec.systemPages {
             guard let systemDir else {
                 throw MirageError.invalid("The /system partition needs the firmware package's files")
@@ -504,6 +502,8 @@ public enum ImageBuilder {
                                 files: try Yaffs2.systemFiles(in: systemDir), progress: progress)
             return
         }
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
+        try output.seek(toOffset: 0)
 
         let input = try resource.map { try FileHandle(forReadingFrom: $0) }
         defer { try? input?.close() }
@@ -559,7 +559,7 @@ public enum ImageBuilder {
         guard requiredPages <= systemPages else {
             throw MirageError.invalid("/system needs \(requiredPages) pages, the partition has \(systemPages)")
         }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
         try output.seek(toOffset: 0)
         let oob = Data(repeating: 0xFF, count: spec.oobSize)
         let erasedPage = Data(repeating: 0xFF, count: spec.pageSize) + oob
@@ -599,7 +599,7 @@ public enum ImageBuilder {
         guard requiredPages <= systemPages else {
             throw MirageError.invalid("/system needs \(requiredPages) pages, the partition has \(systemPages)")
         }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
         try output.seek(toOffset: 0)
         let oob = Data(repeating: 0xFF, count: spec.oobSize)
         let erasedPage = Data(repeating: 0xFF, count: spec.pageSize) + oob
@@ -635,7 +635,7 @@ public enum ImageBuilder {
         }
         let input = try FileHandle(forReadingFrom: resource)
         defer { try? input.close() }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
         let stride = spec.pageSize + spec.oobSize
         try output.seek(toOffset: UInt64(spec.resourceFirstPage * stride))
         let oob = Data(repeating: 0xFF, count: spec.oobSize)
@@ -745,7 +745,7 @@ public enum ImageBuilder {
         guard !overflow, size > 0 else { throw MirageError.invalid("Invalid eMMC image size") }
         let nsect = size / sector
         try MirageFileIO.truncate(descriptor, size: Int64(size), sparse: true)
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
 
         var table = Data()
         for partition in parts {
@@ -816,13 +816,13 @@ public enum ImageBuilder {
             plan.append(.init(name: partition.name, offset: existing.offset,
                               size: existing.size, source: partition.source))
         }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let output = ManagedDescriptorWriter(descriptor: descriptor)
         try writePartitions(plan, into: output, progress: progress, zeroTail: true)
         progress?(1, "Firmware partitions updated")
         return true
     }
 
-    static func writePartitions(_ parts: [GPTPartition], into fh: FileHandle, progress: Progress?, zeroTail: Bool = false) throws {
+    static func writePartitions<W: ImageWriter>(_ parts: [GPTPartition], into fh: W, progress: Progress?, zeroTail: Bool = false) throws {
         let total = parts.compactMap { p in p.source.map { _ in p.size } }.reduce(0, +)
         var done = 0
         for p in parts {
@@ -1006,6 +1006,38 @@ public enum ImageBuilder {
             try FileManager.default.moveItem(at: tmp, to: url)
         }
         #endif
+    }
+}
+
+protocol ImageWriter: AnyObject {
+    func seek(toOffset offset: UInt64) throws
+    func write<T: DataProtocol>(contentsOf data: T) throws
+}
+
+extension FileHandle: ImageWriter {}
+
+/// Sequential writer backed directly by `MirageFileIO.writeAll` so borrowed
+/// CRT file descriptors on Windows are never closed by `FileHandle.deinit`.
+final class ManagedDescriptorWriter: ImageWriter {
+    let descriptor: Int32
+    var offset: Int64 = 0
+
+    init(descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    func seek(toOffset offset: UInt64) throws {
+        guard offset <= UInt64(Int64.max) else {
+            throw MirageError.io("Invalid managed image seek offset")
+        }
+        self.offset = Int64(offset)
+    }
+
+    func write<T: DataProtocol>(contentsOf data: T) throws {
+        let bytes = data as? Data ?? Data(data)
+        guard !bytes.isEmpty else { return }
+        try MirageFileIO.writeAll(descriptor, data: bytes, offset: offset)
+        offset += Int64(bytes.count)
     }
 }
 

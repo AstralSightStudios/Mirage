@@ -371,6 +371,29 @@ public extension DeviceProfile {
         notes: "Panel 212x520, CST92xx touch, SPI NAND (resource romfs + /data). No physical buttons.",
         builtin: true)
 
+    /// Xiaomi Smart Band 12: runs on board "q66" (best1503), 212x520 panel.
+    static let r66 = DeviceProfile(
+        id: "r66",
+        name: "Xiaomi Smart Band 12",
+        family: .band,
+        chip: "best1503",
+        qemuBoard: "q66",
+        productPrefixes: ["miwear.watch.r66"],
+        screen: .init(width: 212, height: 520, shape: .roundedRect, cornerRadius: 106),
+        buttons: [],
+        storage: .init(
+            mainNOR: true,
+            nand: .init(pageSize: 2048, oobSize: 64, pagesPerBlock: 64, blocks: 4096,
+                        resourceImage: "vela_resource.bin", resourceFirstPage: 0,
+                        resourcePages: 65536, dataPages: 184_320),
+            factory: .init(flash: .mainNOR, offset: 32256 * 512, blockSize: 8192,
+                           blockCount: 16, ioSize: 512, diskVersion: 0x0002_0001)),
+        consoleUART: 1,
+        defaults: .init(didPrefix: "150", psnPrefix: "QEMU1503"),
+        accent: "#5AC8FA",
+        notes: "Panel 212x520, CST9217 touch, SC7061 charger, SPI NAND (resource romfs + /data + coredump). Console on UART1; no physical buttons.",
+        builtin: true)
+
     /// Xiaomi Smart Band 9: board "n66" (best1503), 192x490 panel. The
     /// firmware mounts /system from a yaffs2 partition built from its package.
     static let n66 = DeviceProfile(
@@ -493,5 +516,5 @@ public extension DeviceProfile {
         notes: "Panel 432x514 (rm690c0 driver), CST9317 touch on I2C5, SPI NAND (resource romfs + /data).",
         builtin: true)
 
-    static let builtins: [DeviceProfile] = [.p67, .q63, .r62, .q66, .n66, .o66, .n67, .p65, .q65]
+    static let builtins: [DeviceProfile] = [.p67, .q63, .r62, .q66, .r66, .n66, .o66, .n67, .p65, .q65]
 }

@@ -851,13 +851,17 @@ public final class DeviceSession {
 
     // MARK: Input & output
 
-    public func astroboxConnectURL() throws -> URL {
+    public func astroboxConnectLink() throws -> AstroBoxConnectLink {
         guard state == .running, let port = bluetoothPort,
               let device = connectionDevice, let commandLine else {
             throw MirageError.process("Boot the device with its Bluetooth bridge enabled first")
         }
         return try AstroBoxConnectLink.running(device: device, port: port, commandLine: commandLine,
-            credentials: library.paths(for: device).astrobox.appendingPathComponent("credentials.json")).url
+            credentials: library.paths(for: device).astrobox.appendingPathComponent("credentials.json"))
+    }
+
+    public func astroboxConnectURL() throws -> URL {
+        try astroboxConnectLink().url
     }
 
     public func sendConsole(_ data: Data) {

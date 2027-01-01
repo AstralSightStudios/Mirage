@@ -27,6 +27,19 @@ public final class MirageLibrary: @unchecked Sendable {
         return UserDefaults(suiteName: defaultsSuite) ?? .standard
     }
 
+    /// Persists a preference value in the shared Mirage suite.
+    /// On Windows/Linux (`swift-corelibs-foundation`), `UserDefaults` does not
+    /// flush to disk until `synchronize()` is called.
+    public static func setPreference(_ value: Any?, forKey key: String) {
+        let d = defaults
+        if let value {
+            d.set(value, forKey: key)
+        } else {
+            d.removeObject(forKey: key)
+        }
+        d.synchronize()
+    }
+
     public init(root: URL) throws {
         self.root = root
         for dir in [firmwaresDirectory, devicesDirectory, profilesDirectory, downloadsDirectory] {
@@ -61,7 +74,7 @@ public final class MirageLibrary: @unchecked Sendable {
     }
 
     public static func setConfiguredRoot(_ url: URL?) {
-        defaults.set(url?.path, forKey: libraryPathKey)
+        setPreference(url?.path, forKey: libraryPathKey)
     }
 
     public var firmwaresDirectory: URL { root.appendingPathComponent("Firmwares", isDirectory: true) }

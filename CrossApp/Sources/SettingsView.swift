@@ -30,18 +30,25 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     var model: AppModel
+    @State var shutdownOnQuit = ShutdownOnQuitPreference.isEnabled
     @Environment(\.chooseFile) var chooseFile
     @Environment(\.revealFile) var revealFile
 
     var body: some View {
         InspectorSection("Library") {
-            Text(model.library.root.path).textSelectionEnabled()
-            HStack {
+            Text(model.library.root.path)
+                .font(.system(size: 12, design: .monospaced))
+                .textSelectionEnabled()
+            HStack(spacing: 8) {
                 Button("Show Files") { revealFile?(model.library.root) }
                 Button("Choose…") {
                     Task {
-                        guard let url = await chooseFile(title: "Choose the Mirage Library", defaultButtonLabel: "Choose",
-                                                         allowSelectingFiles: false, allowSelectingDirectories: true) else { return }
+                        guard let url = await chooseFile(
+                            title: "Choose the Mirage Library",
+                            defaultButtonLabel: "Choose",
+                            allowSelectingFiles: false,
+                            allowSelectingDirectories: true
+                        ) else { return }
                         model.setLibraryRoot(url)
                     }
                 }
@@ -49,7 +56,14 @@ private struct GeneralSettings: View {
             Footnote("Firmware, devices and their storage images live here. eMMC images are sparse but can grow to several GB each, so pick a volume with room.")
         }
         InspectorSection("Quitting") {
-            Footnote("Devices keep running in the background when Mirage quits; Mirage and miragectl reattach to them. Shut them down from the hub.")
+            Toggle("Shut down running devices when Mirage quits", isOn: Binding(
+                get: { shutdownOnQuit },
+                set: { next in
+                    shutdownOnQuit = next
+                    ShutdownOnQuitPreference.isEnabled = next
+                }
+            ))
+            Footnote("When enabled, closing Mirage asks whether to shut down active devices. Devices left running keep going in the background, and Mirage or miragectl reattaches to them.")
         }
     }
 }
@@ -64,22 +78,40 @@ private struct EmulatorSettings: View {
         let located = QEMULocator.locate()
         InspectorSection("QEMU") {
             ForEach(candidates) { c in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text((c.exists ? (c.url == located ? "● " : "○ ") : "✕ ") + c.title)
-                    Footnote(c.url.path)
+                HStack(alignment: .top, spacing: 8) {
+                    StateDot(active: c.exists && c.url == located, busy: c.exists && c.url != located)
+                        .padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(c.title).font(Font.body.emphasized(c.url == located))
+                        Text(c.url.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.gray)
+                            .textSelectionEnabled()
+                    }
+                    Spacer()
+                    Footnote(c.exists ? (c.url == located ? "Active" : "Available") : "Missing")
                 }
             }
-            HStack {
+            Divider()
+            HStack(spacing: 8) {
                 TextField("Custom qemu-system-arm path", text: $custom)
                 Button("Apply") {
-                    MirageLibrary.defaults.set(custom, forKey: QEMULocator.overrideKey)
+                    MirageLibrary.setPreference(custom, forKey: QEMULocator.overrideKey)
                     candidates = QEMULocator.candidates()
                     load()
                 }
+                .winUIAccentButton()
             }
             if !version.isEmpty {
+                Divider()
                 InfoRow(label: "Version", value: version)
-                Text("Boards: " + boards.joined(separator: ", ")).font(.caption).foregroundColor(.gray)
+                VStack(alignment: .leading, spacing: 2) {
+                    Footnote("Supported Boards")
+                    Text(boards.joined(separator: ", "))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.gray)
+                        .textSelectionEnabled()
+                }
             }
         }
         .onAppear { load() }
@@ -99,16 +131,28 @@ private struct EmulatorSettings: View {
 
 private struct ArchiveSettings: View {
     @State var token = MirageLibrary.defaults.string(forKey: FirmwareArchiveClient.tokenKey) ?? ""
+    @State var saved = false
 
     var body: some View {
         InspectorSection("MiWear Firmware Archives") {
-            InfoRow(label: "Repository", value: FirmwareArchiveClient.repository)
-            HStack {
+            InfoRow(label: "Repository", value: FirmwareArchiveClient.repository, mono: true, copyable: true)
+            HStack(spacing: 8) {
                 Text("GitHub token")
                 SecureField("Optional", text: $token)
-                Button("Save") { MirageLibrary.defaults.set(token, forKey: FirmwareArchiveClient.tokenKey) }
+                    .onSubmit(perform: save)
+                Button(saved ? "Saved" : "Save") { save() }
+                    .winUIAccentButton()
             }
             Footnote("Releases are listed through the GitHub API, which allows 60 requests an hour without a token. Any token works (no scopes needed). Downloads don’t count against the limit.")
+        }
+    }
+
+    private func save() {
+        MirageLibrary.setPreference(token, forKey: FirmwareArchiveClient.tokenKey)
+        saved = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            saved = false
         }
     }
 }

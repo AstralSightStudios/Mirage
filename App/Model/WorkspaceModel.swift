@@ -134,6 +134,7 @@ final class WorkspaceModel {
             guard !Task.isCancelled, let self else { return }
             if let data = try? JSONEncoder().encode(self.state) {
                 UserDefaults.standard.set(data, forKey: key)
+                UserDefaults.standard.synchronize()
             }
         }
     }

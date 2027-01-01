@@ -25,25 +25,26 @@ struct BindingTab: View {
             }
             if d.binding.bound {
                 InspectorSection("AuthKey") {
-                    TextField("AuthKey", text: bind(\.binding.authKey))
+                    TextField("32 hex digits", text: bind(\.binding.authKey))
+                        .font(.system(size: 12, design: .monospaced))
                     if !BindInfo.isValidKey(d.binding.authKey) {
-                        Text("32 hex digits").font(.caption).foregroundColor(.orange)
+                        Text("Must be 32 hexadecimal digits").font(.caption).foregroundColor(.orange)
                     }
-                    Button("Generate New Key") { update { $0.binding.authKey = BindInfo.randomKey() } }
+                    HStack(spacing: 6) {
+                        Button("Generate New Key") { update { $0.binding.authKey = BindInfo.randomKey() } }
+                        Spacer()
+                        CopyButton(text: d.binding.authKey)
+                    }
                     Footnote("The band’s persist.miwear_token_key. Companion apps authenticate with it; a new key means pairing again.")
                 }
                 InspectorSection("Bind Keys") {
                     row("User ID", bind(\.binding.userID))
-                    if revealKeys {
-                        row("Beacon Key", bind(\.binding.beaconKey))
-                        row("IR Key", bind(\.binding.irKey))
-                    } else {
-                        InfoRow(label: "Beacon Key", value: "••••••••")
-                        InfoRow(label: "IR Key", value: "••••••••")
-                    }
+                    secretRow("Beacon Key", bind(\.binding.beaconKey))
+                    secretRow("IR Key", bind(\.binding.irKey))
                     row("Sequence", bind(\.binding.seqnum))
                     HStack {
                         Toggle("Show keys", isOn: $revealKeys)
+                            .toggleStyle(.checkbox)
                         Spacer()
                         Button("Regenerate") {
                             update {
@@ -58,26 +59,34 @@ struct BindingTab: View {
                 row("Device ID", bind(\.identity.did))
                 row("Serial", bind(\.identity.serial))
                 row("Bluetooth", bind(\.identity.bluetoothAddress))
-                Button("Generate New Identity") {
-                    if let p = model.profile(device.profileID) {
-                        update {
-                            let extra = $0.identity.extra
-                            $0.identity = FactoryIdentity.generate(for: p)
-                            $0.identity.extra = extra
+                HStack {
+                    Spacer()
+                    Button("Generate New Identity") {
+                        if let p = model.profile(device.profileID) {
+                            update {
+                                let extra = $0.identity.extra
+                                $0.identity = FactoryIdentity.generate(for: p)
+                                $0.identity.extra = extra
+                            }
                         }
                     }
                 }
             }
             InspectorSection("Extra Factory Properties") {
                 ForEach(d.identity.extra) { p in
-                    HStack {
-                        Text(p.key)
+                    HStack(spacing: 6) {
+                        Text(p.key).font(.system(size: 11.5, design: .monospaced))
                         Spacer()
-                        Text(p.value).foregroundColor(.gray).lineLimit(1)
-                        Button("Remove") { update { $0.identity.extra.removeAll { $0.key == p.key } } }
+                        Text(p.value)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(.gray)
+                            .lineLimit(1)
+                        Button("Remove") {
+                            update { $0.identity.extra.removeAll { $0.key == p.key } }
+                        }
                     }
                 }
-                HStack {
+                HStack(spacing: 6) {
                     TextField("key", text: $newKey)
                     TextField("value", text: $newValue)
                     Button("Add") {
@@ -91,28 +100,34 @@ struct BindingTab: View {
                         newKey = ""
                         newValue = ""
                     }
+                    .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             if let error = validation(d) {
                 Text(error).font(.caption).foregroundColor(.orange).padding(.top, 10)
             }
-            HStack {
-                if changed { Button("Revert") { draft = nil } }
+            HStack(spacing: 8) {
+                if changed {
+                    Button("Revert") { draft = nil }
+                }
                 Spacer()
                 Button(active ? "Save for Next Boot" : "Save") {
                     guard let draft else { return }
                     model.update(draft, rewriteFactory: true)
                     self.draft = nil
                 }
+                .winUIAccentButton()
                 .disabled(!changed || validation(d) != nil)
             }
             .padding(.top, 14)
             if pending && !changed {
-                HStack {
+                HStack(spacing: 8) {
                     Footnote(active ? "Changes are written into the factory partition after the device shuts down."
                                     : "The factory partition is out of date.")
                     Spacer()
-                    if !active { Button("Write Now") { model.applyPendingFactory(device.id) } }
+                    if !active {
+                        Button("Write Now") { model.applyPendingFactory(device.id) }
+                    }
                 }
                 .padding(.top, 8)
             }
@@ -127,7 +142,25 @@ struct BindingTab: View {
         HStack {
             Text(title)
             Spacer()
-            TextField(title, text: text).frame(width: 190)
+            TextField(title, text: text)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(width: 190.0)
+        }
+    }
+
+    @ViewBuilder
+    private func secretRow(_ title: String, _ text: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if revealKeys {
+                TextField(title, text: text)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 190.0)
+            } else {
+                SecureField(title, text: text)
+                    .frame(width: 190.0)
+            }
         }
     }
 
